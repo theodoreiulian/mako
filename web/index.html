@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Remora · Kraken perps scanner</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><path d='M3 18c6-7 16-9 26-4-8 1-12 4-14 8-3-3-7-4-12-4z' fill='%23e8e8ea'/></svg>" />
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 64 28" aria-hidden="true"><path d="M2 17C14 5 38 2 62 11c-16 1-25 6-30 14-6-6-15-8-30-8Z"/><ellipse cx="22" cy="12" rx="8" ry="2.2"/></svg>
+      <div>
+        <div class="wordmark">remora</div>
+        <div class="tagline">every Kraken perpetual, ranked</div>
+      </div>
+    </div>
+    <nav class="views" role="tablist">
+      <button class="view on" data-view="scanner" role="tab">Scanner</button>
+      <button class="view" data-view="track" role="tab">Track record</button>
+    </nav>
+    <div class="bar-right">
+      <div class="budget" id="budget" title="AI spend this month"></div>
+      <button class="ghost" id="settingsBtn" aria-controls="drawer">Settings</button>
+      <button class="scan" id="scanBtn"><span class="scan-label">Scan market</span></button>
+    </div>
+  </header>
+
+  <section class="rail" id="rail" hidden>
+    <ol class="stages" id="stages"></ol>
+    <div class="rail-log" id="railLog" aria-live="polite"></div>
+  </section>
+
+  <main id="scannerView">
+    <section class="context" id="context"></section>
+    <section class="portfolio" id="portfolio"></section>
+
+    <section class="board">
+      <div class="filters" id="filters">
+        <div class="chips" data-filter="tier">
+          <button data-v="trade" class="on">Trade</button>
+          <button data-v="watch">Watch</button>
+          <button data-v="all">All</button>
+        </div>
+        <div class="chips" data-filter="side">
+          <button data-v="any" class="on">Both sides</button>
+          <button data-v="long">Long</button>
+          <button data-v="short">Short</button>
+        </div>
+        <div class="chips" data-filter="cls">
+          <button data-v="any" class="on">All assets</button>
+          <button data-v="crypto">Crypto</button>
+          <button data-v="stock">Stocks</button>
+          <button data-v="macro">Commodities · FX · Index</button>
+        </div>
+        <input type="search" id="search" placeholder="Find ticker…" autocomplete="off" />
+        <div class="count" id="count"></div>
+      </div>
+      <div class="table-wrap">
+        <table class="grid" id="grid">
+          <thead>
+            <tr>
+              <th data-sort="rank" class="num">#</th>
+              <th data-sort="display">Ticker</th>
+              <th data-sort="side">Call</th>
+              <th data-sort="score" class="num">Score</th>
+              <th data-sort="move" class="num" title="Distance to target">Move</th>
+              <th data-sort="roi" class="num" title="Return on margin if the target is hit">ROI @ tgt</th>
+              <th data-sort="pwin" class="num" title="Probability the target is hit before the stop">P(win)</th>
+              <th data-sort="margin" class="num">Margin</th>
+              <th data-sort="lev" class="num">Lev</th>
+              <th data-sort="loss" class="num" title="Loss if the stop is hit, incl. fees">Max loss</th>
+              <th class="num">Stop</th>
+              <th class="num">Target</th>
+              <th data-sort="hold" class="num">Hold</th>
+              <th data-sort="ev" class="num" title="Average profit per trade after fees, spread and funding, weighted by the odds of hitting the target, the stop or the time limit. The % is that profit relative to the margin you put up.">Exp. profit</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="empty" id="empty" hidden></div>
+      </div>
+    </section>
+    <footer class="foot" id="foot"></footer>
+  </main>
+
+  <main id="trackView" hidden></main>
+
+  <aside class="drawer" id="drawer" aria-hidden="true">
+    <div class="drawer-head">
+      <h2>Settings</h2>
+      <button class="ghost" id="closeDrawer">Close</button>
+    </div>
+    <form id="settingsForm"></form>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <script src="/static/app.js" type="module"></script>
+</body>
+</html>

@@ -1,0 +1,147 @@
+"""Shared HTTP client: per-host concurrency limits, retries with backoff, and a small TTL cache."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import time
+from typing import Any
+from urllib.parse import urlencode, urlparse
+
+import httpx
+
+log = logging.getLogger("remora.net")
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"
+)
+
+# Max simultaneous requests per host. Sites that rate limit hard get 1-3.
+HOST_LIMITS = {
+    "futures.kraken.com": 8,
+    "fapi.binance.com": 6,
+    "api.bybit.com": 4,
+    "news.google.com": 3,
+    "www.bing.com": 2,
+    "api.bsky.app": 4,
+    "api.coingecko.com": 1,
+    "finviz.com": 1,
+    "generativelanguage.googleapis.com": 16,
+    "api.typesafe.ai": 16,
+}
+DEFAULT_HOST_LIMIT = 4
+
+
+class FetchError(Exception):
+    pass
+
+
+class Fetcher:
+    def __init__(self, timeout: float = 20.0):
+        self.client = httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout, connect=10.0),
+            follow_redirects=True,
+            headers={"User-Agent": BROWSER_UA, "Accept-Language": "en-US,en;q=0.9"},
+            limits=httpx.Limits(max_connections=80, max_keepalive_connections=40),
+        )
+        self._sems: dict[str, asyncio.Semaphore] = {}
+        self._cache: dict[str, tuple[float, Any]] = {}
+        self._cooldown: dict[str, float] = {}
+        self.stats = {"requests": 0, "errors": 0, "cache_hits": 0}
+
+    async def close(self) -> None:
+        await self.client.aclose()
+
+    def _sem(self, host: str) -> asyncio.Semaphore:
+        if host not in self._sems:
+            self._sems[host] = asyncio.Semaphore(HOST_LIMITS.get(host, DEFAULT_HOST_LIMIT))
+        return self._sems[host]
+
+    async def request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict | None = None,
+        json_body: Any = None,
+        headers: dict | None = None,
+        ttl: float = 0,
+        retries: int = 3,
+        timeout: float | None = None,
+        as_json: bool = True,
+    ) -> Any:
+        full = url + ("?" + urlencode(params) if params else "")
+        key = f"{method} {full} {json.dumps(json_body, sort_keys=True) if json_body is not None else ''}"
+        if ttl > 0 and key in self._cache:
+            exp, val = self._cache[key]
+            if exp > time.time():
+                self.stats["cache_hits"] += 1
+                return val
+        host = urlparse(url).netloc
+        last_exc: Exception | None = None
+        for attempt in range(retries + 1):
+            wait = self._cooldown.get(host, 0) - time.time()
+            if wait > 0:
+                await asyncio.sleep(min(wait, 30))
+            async with self._sem(host):
+                try:
+                    self.stats["requests"] += 1
+                    resp = await self.client.request(
+                        method,
+                        url,
+                        params=params,
+                        json=json_body,
+                        headers=headers,
+                        timeout=timeout if timeout else httpx.USE_CLIENT_DEFAULT,
+                    )
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
+                    await asyncio.sleep(0.6 * (2**attempt) + random.random() * 0.3)
+                    continue
+            if resp.status_code in (429, 503, 529) or resp.status_code >= 500:
+                retry_after = resp.headers.get("retry-after")
+                delay = float(retry_after) if retry_after and retry_after.replace(".", "").isdigit() else 1.5 * (2**attempt)
+                delay = min(delay, 20) + random.random() * 0.5
+                if resp.status_code == 429:
+                    self._cooldown[host] = time.time() + delay
+                last_exc = FetchError(f"{resp.status_code} from {host}")
+                await asyncio.sleep(delay)
+                continue
+            if resp.status_code >= 400:
+                self.stats["errors"] += 1
+                body = resp.text[:300]
+                raise FetchError(f"{resp.status_code} from {host}: {body}")
+            if as_json:
+                try:
+                    val = resp.json()
+                except ValueError as exc:
+                    self.stats["errors"] += 1
+                    raise FetchError(f"invalid JSON from {host}") from exc
+            else:
+                val = resp.text
+            if ttl > 0:
+                self._cache[key] = (time.time() + ttl, val)
+            return val
+        self.stats["errors"] += 1
+        raise FetchError(f"{method} {host} failed after {retries + 1} attempts: {last_exc}")
+
+    async def get_json(self, url: str, **kw) -> Any:
+        return await self.request("GET", url, **kw)
+
+    async def get_text(self, url: str, **kw) -> str:
+        return await self.request("GET", url, as_json=False, **kw)
+
+    async def post_json(self, url: str, body: Any, **kw) -> Any:
+        return await self.request("POST", url, json_body=body, **kw)
+
+
+async def safe(coro, default=None, label: str = ""):
+    """Await a coroutine and return `default` on any error (logged)."""
+    try:
+        return await coro
+    except Exception as exc:  # noqa: BLE001 - sources are best-effort by design
+        log.debug("source failed %s: %s", label, exc)
+        return default

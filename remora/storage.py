@@ -1,0 +1,157 @@
+"""SQLite persistence: scans, AI usage ledger (for the monthly budget) and the
+recommendation journal used to measure the scanner's real hit rate."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from datetime import datetime, timezone
+
+from .config import DATA_DIR, DB_PATH
+
+_lock = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS scans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at REAL, finished_at REAL, status TEXT,
+  summary TEXT, results TEXT
+);
+CREATE TABLE IF NOT EXISTS usage (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL, month TEXT, provider TEXT, model TEXT,
+  input_tokens INTEGER, output_tokens INTEGER, searches INTEGER,
+  cost_usd REAL, scan_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS recs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  scan_id INTEGER, ts REAL, symbol TEXT, side TEXT,
+  entry REAL, stop REAL, target REAL, max_hold_h REAL,
+  p_win REAL, expected_r REAL, margin_eur REAL, leverage REAL, rank INTEGER,
+  status TEXT DEFAULT 'open', outcome_r REAL, closed_at REAL, exit_price REAL, note TEXT
+);
+CREATE INDEX IF NOT EXISTS recs_status ON recs(status);
+"""
+
+
+def _conn() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def init() -> None:
+    with _lock, _conn() as c:
+        c.executescript(SCHEMA)
+
+
+def month_key(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(ts or time.time(), timezone.utc).strftime("%Y-%m")
+
+
+def log_usage(provider: str, model: str, inp: int, out: int, searches: int, cost_usd: float, scan_id: int | None) -> None:
+    with _lock, _conn() as c:
+        c.execute(
+            "INSERT INTO usage(ts, month, provider, model, input_tokens, output_tokens, searches, cost_usd, scan_id)"
+            " VALUES (?,?,?,?,?,?,?,?,?)",
+            (time.time(), month_key(), provider, model, inp, out, searches, cost_usd, scan_id),
+        )
+
+
+def month_usage(month: str | None = None) -> dict:
+    month = month or month_key()
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT provider, model, SUM(input_tokens) i, SUM(output_tokens) o, SUM(searches) s,"
+            " SUM(cost_usd) usd, COUNT(*) n FROM usage WHERE month=? GROUP BY provider, model",
+            (month,),
+        ).fetchall()
+    by = [dict(r) for r in rows]
+    return {
+        "month": month,
+        "cost_usd": sum(r["usd"] or 0 for r in by),
+        "searches": sum(r["s"] or 0 for r in by),
+        "by_model": by,
+    }
+
+
+def scan_usage(scan_id: int) -> dict:
+    with _lock, _conn() as c:
+        r = c.execute(
+            "SELECT SUM(input_tokens) i, SUM(output_tokens) o, SUM(searches) s, SUM(cost_usd) usd, COUNT(*) n"
+            " FROM usage WHERE scan_id=?",
+            (scan_id,),
+        ).fetchone()
+    return dict(r) if r else {}
+
+
+def create_scan() -> int:
+    with _lock, _conn() as c:
+        cur = c.execute("INSERT INTO scans(started_at, status) VALUES (?, 'running')", (time.time(),))
+        return int(cur.lastrowid)
+
+
+def finish_scan(scan_id: int, status: str, summary: dict, results: list[dict]) -> None:
+    with _lock, _conn() as c:
+        c.execute(
+            "UPDATE scans SET finished_at=?, status=?, summary=?, results=? WHERE id=?",
+            (time.time(), status, json.dumps(summary, default=str), json.dumps(results, default=str), scan_id),
+        )
+
+
+def get_scan(scan_id: int | None = None) -> dict | None:
+    with _lock, _conn() as c:
+        if scan_id is None:
+            r = c.execute("SELECT * FROM scans WHERE status='done' ORDER BY id DESC LIMIT 1").fetchone()
+        else:
+            r = c.execute("SELECT * FROM scans WHERE id=?", (scan_id,)).fetchone()
+    if not r:
+        return None
+    return {
+        "id": r["id"],
+        "started_at": r["started_at"],
+        "finished_at": r["finished_at"],
+        "status": r["status"],
+        "summary": json.loads(r["summary"] or "{}"),
+        "results": json.loads(r["results"] or "[]"),
+    }
+
+
+def list_scans(limit: int = 30) -> list[dict]:
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT id, started_at, finished_at, status FROM scans ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_recs(scan_id: int, recs: list[dict]) -> None:
+    with _lock, _conn() as c:
+        for r in recs:
+            c.execute(
+                "INSERT INTO recs(scan_id, ts, symbol, side, entry, stop, target, max_hold_h, p_win, expected_r,"
+                " margin_eur, leverage, rank) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (scan_id, time.time(), r["symbol"], r["side"], r["entry"], r["stop"], r["target"], r["max_hold_h"],
+                 r["p_win"], r["expected_r"], r["margin_eur"], r["leverage"], r["rank"]),
+            )
+
+
+def open_recs() -> list[dict]:
+    with _lock, _conn() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM recs WHERE status='open'").fetchall()]
+
+
+def close_rec(rec_id: int, status: str, outcome_r: float, closed_at: float, exit_price: float, note: str) -> None:
+    with _lock, _conn() as c:
+        c.execute(
+            "UPDATE recs SET status=?, outcome_r=?, closed_at=?, exit_price=?, note=? WHERE id=?",
+            (status, outcome_r, closed_at, exit_price, note, rec_id),
+        )
+
+
+def all_recs(limit: int = 500) -> list[dict]:
+    with _lock, _conn() as c:
+        return [dict(r) for r in c.execute("SELECT * FROM recs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
