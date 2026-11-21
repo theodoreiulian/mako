@@ -83,6 +83,11 @@ class Settings:
     maker_fee: float = 0.0002
     min_volume_usd: float = 150_000.0  # 24h volume below this is flagged illiquid
 
+    # Spot xStocks (Crash Dips tool)
+    spot_capital_eur: float = 1000.0
+    spot_fee_pct: float = 0.0026  # Kraken Spot taker / Convert estimate (0.26%)
+    crash_scan_scope: str = "core"  # "core" (~80 flagship liquid xStocks) | "all" (all Kraken spot xStocks)
+
     # AI
     llm_enabled: bool = True
     gemini_model: str = "gemini-3.1-flash-lite"
@@ -139,6 +144,10 @@ def update_settings(s: Settings, patch: dict, persist: bool = True) -> Settings:
     data["margin_max_eur"] = max(data["margin_min_eur"], data["margin_max_eur"])
     data["leverage_min"] = max(1.0, data["leverage_min"])
     data["leverage_max"] = max(data["leverage_min"], data["leverage_max"])
+    data["spot_capital_eur"] = max(25.0, data["spot_capital_eur"])
+    data["spot_fee_pct"] = max(0.0, min(0.05, data["spot_fee_pct"]))
+    if data["crash_scan_scope"] not in ("core", "all"):
+        data["crash_scan_scope"] = "core"
     if data["risk_profile"] not in RISK_PROFILES:
         data["risk_profile"] = "growth"
     if data["region"] not in ("eu", "intl"):

@@ -1,4 +1,5 @@
-// Remora UI: the Sunday trades page. Vanilla ES module, no build step.
+// Remora UI: the Sunday trades page plus the Crash dips view. Vanilla ES module, no build step.
+import { initCrash, onCrashViewShown } from "/static/crash.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -33,6 +34,11 @@ const SETTINGS_FORM = [
     ["leverage_min", "Min leverage", "number"], ["leverage_max", "Max leverage", "number"],
     ["risk_profile", "Risk profile", ["conservative", "balanced", "growth"], "growth = ¼ Kelly, ≤3% of capital lost per stop"],
     ["max_portfolio_margin_pct", "Max share of capital as margin", "number"],
+  ]],
+  ["Spot xStocks (Crash Dips)", [
+    ["spot_capital_eur", "Spot capital (€)", "number", "Zero-leverage Kraken xStocks dip budget"],
+    ["spot_fee_pct", "Kraken Spot fee", "number", "0.0026 = 0.26% taker / 0.0016 maker"],
+    ["crash_scan_scope", "Default crash scope", ["core", "all"], "core = ~85 major liquid stocks/ETFs; all = all 178 Spot xStocks"],
   ]],
   ["Kraken", [
     ["region", "Platform", ["eu", "intl"], "eu = Kraken EU (MiFID) contracts and 10x retail cap"],
@@ -224,8 +230,16 @@ function bind() {
     openDrawer(false);
     await renderWeekend(true);  // re-size the positions with the new settings
   });
+  $$(".view").forEach((b) => b.addEventListener("click", () => {
+    $$(".view").forEach((x) => x.classList.toggle("on", x === b));
+    const v = b.dataset.view;
+    $("#weekendView").hidden = v !== "weekend";
+    $("#crashView").hidden = v !== "crash";
+    if (v === "crash") onCrashViewShown();
+  }));
 }
 
 bind();
 state.settings = await api("/api/settings");
 await renderWeekend();
+initCrash();

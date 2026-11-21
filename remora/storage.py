@@ -33,6 +33,16 @@ CREATE TABLE IF NOT EXISTS recs (
   status TEXT DEFAULT 'open', outcome_r REAL, closed_at REAL, exit_price REAL, note TEXT
 );
 CREATE INDEX IF NOT EXISTS recs_status ON recs(status);
+CREATE TABLE IF NOT EXISTS crash_scans (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  started_at REAL, finished_at REAL, status TEXT,
+  scope TEXT, summary TEXT, results TEXT
+);
+CREATE TABLE IF NOT EXISTS research_cache (
+  ticker TEXT PRIMARY KEY,
+  fetched_at REAL,
+  payload TEXT
+);
 """
 
 
@@ -167,3 +177,68 @@ def all_recs(limit: int = 500, strategy: str | None = None) -> list[dict]:
         else:
             rows = c.execute("SELECT * FROM recs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(r) for r in rows]
+
+
+# ---------- crash dip study persistence ----------
+
+def create_crash_scan(scope: str = "core") -> int:
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "INSERT INTO crash_scans(started_at, status, scope) VALUES (?, 'running', ?)",
+            (time.time(), scope),
+        )
+        return int(cur.lastrowid)
+
+
+def finish_crash_scan(scan_id: int, status: str, summary: dict, results: list[dict]) -> None:
+    with _lock, _conn() as c:
+        c.execute(
+            "UPDATE crash_scans SET finished_at=?, status=?, summary=?, results=? WHERE id=?",
+            (time.time(), status, json.dumps(summary, default=str), json.dumps(results, default=str), scan_id),
+        )
+
+
+def get_crash_scan(scan_id: int | None = None) -> dict | None:
+    with _lock, _conn() as c:
+        if scan_id is None:
+            r = c.execute("SELECT * FROM crash_scans WHERE status='done' ORDER BY id DESC LIMIT 1").fetchone()
+        else:
+            r = c.execute("SELECT * FROM crash_scans WHERE id=?", (scan_id,)).fetchone()
+    if not r:
+        return None
+    return {
+        "id": r["id"],
+        "started_at": r["started_at"],
+        "finished_at": r["finished_at"],
+        "status": r["status"],
+        "scope": r["scope"],
+        "summary": json.loads(r["summary"] or "{}"),
+        "results": json.loads(r["results"] or "[]"),
+    }
+
+
+def list_crash_scans(limit: int = 20) -> list[dict]:
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT id, started_at, finished_at, status, scope FROM crash_scans ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_research_cache(ticker: str, payload: dict) -> None:
+    with _lock, _conn() as c:
+        c.execute(
+            "INSERT OR REPLACE INTO research_cache(ticker, fetched_at, payload) VALUES (?, ?, ?)",
+            (ticker.upper(), time.time(), json.dumps(payload, default=str)),
+        )
+
+
+def get_research_cache(ticker: str, max_age_s: float = 1800) -> dict | None:
+    with _lock, _conn() as c:
+        r = c.execute("SELECT fetched_at, payload FROM research_cache WHERE ticker=?", (ticker.upper(),)).fetchone()
+    if not r:
+        return None
+    if time.time() - r["fetched_at"] > max_age_s:
+        return None
+    return json.loads(r["payload"] or "{}")

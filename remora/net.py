@@ -22,6 +22,10 @@ BROWSER_UA = (
 # Max simultaneous requests per host. Sites that rate limit hard get 1-3.
 HOST_LIMITS = {
     "futures.kraken.com": 8,
+    "api.kraken.com": 6,
+    "api.nasdaq.com": 3,
+    "cdn.cboe.com": 4,
+    "home.treasury.gov": 2,
     "fapi.binance.com": 6,
     "api.bybit.com": 4,
     "news.google.com": 6,

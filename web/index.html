@@ -19,12 +19,23 @@
         <div class="tagline">Sunday trades on Kraken stock perps</div>
       </div>
     </div>
+    <nav class="views" role="tablist">
+      <button class="view on" data-view="weekend" role="tab">Sunday trades</button>
+      <button class="view" data-view="crash" role="tab">Crash dips</button>
+    </nav>
     <div class="bar-right">
       <button class="ghost" id="settingsBtn" aria-controls="drawer">Settings</button>
     </div>
   </header>
 
+  <section class="rail" id="crashRail" hidden>
+    <ol class="stages stages-7" id="crashStages"></ol>
+    <div class="rail-log" id="crashRailLog" aria-live="polite"></div>
+  </section>
+
   <main id="weekendView"></main>
+
+  <main id="crashView" hidden></main>
 
   <aside class="drawer" id="drawer" aria-hidden="true">
     <div class="drawer-head">
