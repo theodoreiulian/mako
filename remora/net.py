@@ -24,9 +24,9 @@ HOST_LIMITS = {
     "futures.kraken.com": 8,
     "fapi.binance.com": 6,
     "api.bybit.com": 4,
-    "news.google.com": 3,
+    "news.google.com": 6,
     "www.bing.com": 2,
-    "api.bsky.app": 4,
+    "api.bsky.app": 8,
     "api.coingecko.com": 1,
     "finviz.com": 1,
     "generativelanguage.googleapis.com": 16,
@@ -37,6 +37,15 @@ DEFAULT_HOST_LIMIT = 4
 
 class FetchError(Exception):
     pass
+
+
+class RateLimited(FetchError):
+    """A 429 the caller asked to handle itself (it carries the response body)."""
+
+    def __init__(self, host: str, body: str, retry_after: float | None):
+        super().__init__(f"429 from {host}: {body[:300]}")
+        self.body = body
+        self.retry_after = retry_after
 
 
 class Fetcher:
@@ -72,6 +81,7 @@ class Fetcher:
         retries: int = 3,
         timeout: float | None = None,
         as_json: bool = True,
+        retry_429: bool = True,
     ) -> Any:
         full = url + ("?" + urlencode(params) if params else "")
         key = f"{method} {full} {json.dumps(json_body, sort_keys=True) if json_body is not None else ''}"
@@ -101,6 +111,9 @@ class Fetcher:
                     last_exc = exc
                     await asyncio.sleep(0.6 * (2**attempt) + random.random() * 0.3)
                     continue
+            if resp.status_code == 429 and not retry_429:
+                ra = resp.headers.get("retry-after")
+                raise RateLimited(host, resp.text, float(ra) if ra and ra.replace(".", "").isdigit() else None)
             if resp.status_code in (429, 503, 529) or resp.status_code >= 500:
                 retry_after = resp.headers.get("retry-after")
                 delay = float(retry_after) if retry_after and retry_after.replace(".", "").isdigit() else 1.5 * (2**attempt)

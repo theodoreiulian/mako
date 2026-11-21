@@ -59,9 +59,9 @@ def event_tags(text: str) -> list[str]:
 
 
 def aggregate(items: list[dict], half_life_h: float = 24.0, scores: list[float] | None = None,
-              weights: list[float] | None = None) -> dict:
+              weights: list[float] | None = None, now: float | None = None) -> dict:
     """Recency-weighted average sentiment in [-1, 1]. `scores` overrides the lexicon."""
-    now = time.time()
+    now = time.time() if now is None else now
     num = den = 0.0
     for i, it in enumerate(items):
         s = scores[i] if scores is not None else headline_score(it["title"] + " " + it.get("summary", ""))

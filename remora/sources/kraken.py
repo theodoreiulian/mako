@@ -195,6 +195,18 @@ async def get_candles(f: Fetcher, symbol: str, res: str, bars: int) -> dict[str,
     return {"t": arr[:, 0], "o": arr[:, 1], "h": arr[:, 2], "l": arr[:, 3], "c": arr[:, 4], "v": arr[:, 5]}
 
 
+def closed_bars(candles: dict[str, dict], now: float) -> dict[str, dict]:
+    """Drop the candle that is still forming, so live signals use the same closed bars
+    the setup statistics (and the historical replay) were computed on."""
+    out = {}
+    for tf, k in candles.items():
+        n = len(k.get("t", []))
+        if n and k["t"][-1] + RES_SECONDS.get(tf, 0) > now:
+            k = {f: v[:-1] for f, v in k.items()}
+        out[tf] = k
+    return out
+
+
 async def get_eurusd(f: Fetcher) -> float:
     data = await f.get_json("https://api.kraken.com/0/public/Ticker", params={"pair": "EURUSD"}, ttl=300)
     res = data.get("result", {})

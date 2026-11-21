@@ -54,6 +54,10 @@ def plan(
     funding_hourly: float | None,
     settings: Settings,
     eurusd: float,
+    risk_cfg: dict | None = None,
+    e_r_cap: float | None = None,
+    e_r_override: float | None = None,
+    risk_frac_override: float | None = None,
 ) -> dict:
     sgn = 1 if side == "long" else -1
     s = ks * atr / entry  # stop distance (fraction of price)
@@ -66,10 +70,16 @@ def plan(
     p_win, p_loss = probs["win"], probs["loss"]
     p_to, r_to = probs.get("timeout", 0.0), probs.get("r_timeout", 0.0)
     e_r = max(-3.0, expected_r(p_win, p_loss, p_to, r_to, rr, cost_r))
+    if e_r_cap is not None:  # never expect more than plans like this one actually realised
+        e_r = min(e_r, e_r_cap)
+    if e_r_override is not None:  # a strategy with its own measured expectancy (weekend reversal, ranked picks)
+        e_r = e_r_override
 
-    risk_cfg = settings.risk()
+    risk_cfg = {**settings.risk(), **(risk_cfg or {})}
     kelly = max(0.0, e_r) / rr  # fraction of capital to lose at the stop
     risk_frac = min(risk_cfg["kelly_fraction"] * kelly, risk_cfg["max_risk_pct"])
+    if risk_frac_override is not None:  # fixed-risk sizing (picks without a proven edge)
+        risk_frac = min(risk_frac_override, risk_cfg["max_risk_pct"])
     capital = settings.capital_eur
     risk_eur_target = risk_frac * capital
 

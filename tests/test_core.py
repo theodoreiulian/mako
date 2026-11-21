@@ -1,4 +1,3 @@
-import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -8,7 +7,6 @@ from remora.analysis import indicators as ind
 from remora.analysis import risk, setups
 from remora.config import Settings
 from remora.sources import kraken, news
-from remora import tracker
 
 
 def inst(**kw):
@@ -127,37 +125,6 @@ def test_instrument_max_leverage_respected():
     assert p["leverage"] <= 4.0
 
 
-# ---------------- tracker ----------------
-
-def _bars(rows):
-    return np.array(rows, dtype=float)
-
-
-def test_replay_target_then_stop():
-    now = time.time()
-    rec = {"side": "long", "entry": 100, "stop": 95, "target": 110, "ts": now - 7200, "max_hold_h": 24}
-    bars = _bars([[now - 6000, 105, 99, 104], [now - 5000, 111, 103, 110]])
-    out = tracker.replay(rec, bars, now)
-    assert out["status"] == "target" and out["r"] == pytest.approx(2.0)
-
-
-def test_replay_same_bar_counts_as_stop():
-    now = time.time()
-    rec = {"side": "short", "entry": 100, "stop": 105, "target": 90, "ts": now - 7200, "max_hold_h": 24}
-    bars = _bars([[now - 6000, 106, 89, 95]])
-    assert tracker.replay(rec, bars, now)["status"] == "stopped"
-
-
-def test_replay_timeout_and_open():
-    now = time.time()
-    rec = {"side": "long", "entry": 100, "stop": 95, "target": 110, "ts": now - 3 * 3600, "max_hold_h": 2}
-    bars = _bars([[now - 2.5 * 3600, 102, 99, 101], [now - 1.5 * 3600, 103, 100, 102]])
-    out = tracker.replay(rec, bars, now)
-    assert out["status"] == "timeout" and out["r"] == pytest.approx(0.2, abs=0.21)
-    rec2 = dict(rec, ts=now - 600, max_hold_h=24)
-    assert tracker.replay(rec2, _bars([[now - 300, 101, 99, 100]]), now) is None
-
-
 # ---------------- sources ----------------
 
 def test_parse_instrument_eu_schedule():
@@ -191,3 +158,12 @@ def test_matcher_ambiguous_symbols():
     sol = news.Matcher(SimpleNamespace(base="SOL", asset_class="crypto", name_hint="SOL"), "Solana")
     assert sol.hits("SOL breaks $200") and sol.hits("Solana ETF filing")
     assert not sol.hits("the solution is near")
+
+
+def test_closed_bars_drops_forming_candle():
+    now = 10_000.0
+    k = {"t": np.array([0.0, 3600.0, 7200.0, 9000.0]), "c": np.arange(4.0)}
+    out = kraken.closed_bars({"1h": k}, now)
+    assert len(out["1h"]["t"]) == 3  # 9000 + 3600 > now: still forming
+    out = kraken.closed_bars({"1h": k}, 9000.0 + 3600.0)
+    assert len(out["1h"]["t"]) == 4

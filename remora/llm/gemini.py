@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import time
 
 from .. import storage
 from ..config import GROUNDING_FREE_QUERIES_PER_MONTH, GROUNDING_USD_PER_QUERY, price_for
-from ..net import Fetcher
+from ..net import Fetcher, RateLimited
 
 API = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 INTERACTIONS = "https://generativelanguage.googleapis.com/v1beta/interactions"
@@ -16,6 +18,33 @@ API_REVISION = "2026-05-20"
 
 class LLMError(Exception):
     pass
+
+
+class QuotaExhausted(LLMError):
+    """The key's quota is used up (daily request/token cap, or billing). Retrying cannot help."""
+
+
+def classify_429(body: str) -> tuple[str, float | None, str]:
+    """('daily' | 'rate', retry delay in seconds, quota id) from a Gemini 429 body.
+
+    Google returns RESOURCE_EXHAUSTED with a QuotaFailure listing the quota that tripped
+    (e.g. GenerateRequestsPerDayPerProjectPerModel vs ...PerMinute...) and a RetryInfo delay.
+    """
+    try:
+        err = json.loads(body).get("error") or {}
+    except (ValueError, AttributeError):
+        err = {}
+    quota_ids, delay = [], None
+    for d in err.get("details") or []:
+        t = d.get("@type", "")
+        if t.endswith("QuotaFailure"):
+            quota_ids += [v.get("quotaId") or v.get("quotaMetric") or "" for v in d.get("violations") or []]
+        elif t.endswith("RetryInfo"):
+            m = re.match(r"([\d.]+)s", str(d.get("retryDelay") or ""))
+            delay = float(m.group(1)) if m else None
+    text = " ".join(quota_ids) + " " + str(err.get("message") or "")
+    daily = re.search(r"per ?day|PerDay|daily|billing|credits|prepay", text, re.I) is not None
+    return ("daily" if daily else "rate"), delay, (quota_ids[0] if quota_ids else str(err.get("message") or "")[:120])
 
 
 def parse_json(text: str):
@@ -41,6 +70,30 @@ class Gemini:
         self.spent_usd = 0.0
         self.calls = 0
         self.searches = 0
+        self.exhausted: str | None = None  # set once the quota is gone: later calls fail fast
+        self.cooldown_until = 0.0  # shared back-off after a per-minute 429
+        self.rate_limited = 0
+
+    async def _post(self, url: str, body: dict, headers: dict, timeout: float, attempts: int = 4) -> dict:
+        """POST with Gemini-aware 429 handling: stop for good on a daily quota, wait out a per-minute one."""
+        for attempt in range(attempts):
+            if self.exhausted:
+                raise QuotaExhausted(self.exhausted)
+            wait = self.cooldown_until - time.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                return await self.f.post_json(url, body, headers=headers, retries=2, timeout=timeout, retry_429=False)
+            except RateLimited as exc:
+                self.rate_limited += 1
+                kind, delay, quota = classify_429(exc.body)
+                if kind == "daily":
+                    self.exhausted = f"Gemini quota exhausted ({quota})"
+                    raise QuotaExhausted(self.exhausted) from exc
+                delay = min(90.0, delay or exc.retry_after or 5.0 * (2 ** attempt))
+                self.cooldown_until = max(self.cooldown_until, time.time() + delay)
+        self.exhausted = "Gemini kept rate-limiting this key (per-minute limit) after several waits"
+        raise QuotaExhausted(self.exhausted)
 
     async def generate(
         self,
@@ -69,7 +122,9 @@ class Gemini:
 
         headers = {"x-goog-api-key": self.key, "Content-Type": "application/json"}
         try:
-            data = await self.f.post_json(API.format(model=model), body, headers=headers, retries=3, timeout=120)
+            data = await self._post(API.format(model=model), body, headers, timeout=120)
+        except QuotaExhausted:
+            raise
         except Exception as exc:
             msg = str(exc)
             # Some models refuse JSON schema together with tools: retry with JSON in plain text.
@@ -79,7 +134,7 @@ class Gemini:
                 body["contents"][0]["parts"][0]["text"] += (
                     "\n\nReturn ONLY a JSON object matching this JSON schema, no prose:\n" + json.dumps(schema)
                 )
-                data = await self.f.post_json(API.format(model=model), body, headers=headers, retries=2, timeout=120)
+                data = await self._post(API.format(model=model), body, headers, timeout=120)
             else:
                 raise LLMError(msg[:400]) from exc
 
@@ -135,7 +190,9 @@ class Gemini:
         }
         headers = {"x-goog-api-key": self.key, "Api-Revision": API_REVISION}
         try:
-            data = await self.f.post_json(INTERACTIONS, body, headers=headers, retries=3, timeout=150)
+            data = await self._post(INTERACTIONS, body, headers, timeout=150)
+        except QuotaExhausted:
+            raise
         except Exception as exc:
             raise LLMError(str(exc)[:400]) from exc
         usage = data.get("usage") or {}

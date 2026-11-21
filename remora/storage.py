@@ -46,6 +46,11 @@ def _conn() -> sqlite3.Connection:
 def init() -> None:
     with _lock, _conn() as c:
         c.executescript(SCHEMA)
+        cols = {r[1] for r in c.execute("PRAGMA table_info(recs)")}
+        if "features" not in cols:  # inputs of each call, so the edge model can learn from live outcomes
+            c.execute("ALTER TABLE recs ADD COLUMN features TEXT")
+        if "strategy" not in cols:  # "scanner" (weekday) or "weekend" (Sunday reversal)
+            c.execute("ALTER TABLE recs ADD COLUMN strategy TEXT DEFAULT 'scanner'")
 
 
 def month_key(ts: float | None = None) -> str:
@@ -133,9 +138,11 @@ def save_recs(scan_id: int, recs: list[dict]) -> None:
         for r in recs:
             c.execute(
                 "INSERT INTO recs(scan_id, ts, symbol, side, entry, stop, target, max_hold_h, p_win, expected_r,"
-                " margin_eur, leverage, rank) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " margin_eur, leverage, rank, features, strategy) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (scan_id, time.time(), r["symbol"], r["side"], r["entry"], r["stop"], r["target"], r["max_hold_h"],
-                 r["p_win"], r["expected_r"], r["margin_eur"], r["leverage"], r["rank"]),
+                 r["p_win"], r["expected_r"], r["margin_eur"], r["leverage"], r["rank"],
+                 json.dumps(r.get("features"), default=str) if r.get("features") else None,
+                 r.get("strategy") or "scanner"),
             )
 
 
@@ -152,6 +159,11 @@ def close_rec(rec_id: int, status: str, outcome_r: float, closed_at: float, exit
         )
 
 
-def all_recs(limit: int = 500) -> list[dict]:
+def all_recs(limit: int = 500, strategy: str | None = None) -> list[dict]:
     with _lock, _conn() as c:
-        return [dict(r) for r in c.execute("SELECT * FROM recs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()]
+        if strategy:
+            rows = c.execute("SELECT * FROM recs WHERE COALESCE(strategy, 'scanner')=? ORDER BY id DESC LIMIT ?",
+                             (strategy, limit)).fetchall()
+        else:
+            rows = c.execute("SELECT * FROM recs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]

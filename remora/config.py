@@ -23,7 +23,14 @@ load_dotenv(ROOT / ".env")
 
 # Risk profiles: fraction of the Kelly bet to use, and a hard cap on the money
 # lost at the stop, as a share of capital.
+# Lowered after the one-year replay (docs/backtest-results.md): the old growth profile
+# (½ Kelly, 10%) drew down 87%; ¼ Kelly with a 3% cap roughly halved drawdowns.
 RISK_PROFILES = {
+    "conservative": {"kelly_fraction": 0.1, "max_risk_pct": 0.01},
+    "balanced": {"kelly_fraction": 0.15, "max_risk_pct": 0.02},
+    "growth": {"kelly_fraction": 0.25, "max_risk_pct": 0.03},
+}
+LEGACY_RISK_PROFILES = {
     "conservative": {"kelly_fraction": 0.25, "max_risk_pct": 0.03},
     "balanced": {"kelly_fraction": 0.35, "max_risk_pct": 0.06},
     "growth": {"kelly_fraction": 0.5, "max_risk_pct": 0.10},
@@ -82,10 +89,11 @@ class Settings:
     gemini_thinking: str = "low"
     deep_model: str = "gemini-3.1-flash-lite"
     deep_dive_count: int = 8
+    ai_top_n: int = 12  # Gemini writes the analysis for this many top-ranked tickers
     decision_provider: str = "auto"  # auto | jev | gemini | off
     jev_model: str = "jev-latest"
     monthly_budget_eur: float = 20.0
-    llm_concurrency: int = 10
+    llm_concurrency: int = 4
 
     def risk(self) -> dict:
         return RISK_PROFILES.get(self.risk_profile, RISK_PROFILES["growth"])
