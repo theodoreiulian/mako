@@ -58,6 +58,8 @@ def plan(
     e_r_cap: float | None = None,
     e_r_override: float | None = None,
     risk_frac_override: float | None = None,
+    liq_buffer: float = LIQ_BUFFER,
+    max_leverage_override: float | None = None,
 ) -> dict:
     sgn = 1 if side == "long" else -1
     s = ks * atr / entry  # stop distance (fraction of price)
@@ -91,8 +93,10 @@ def plan(
 
     # Leverage: keep liquidation well beyond the stop.
     mm = inst.maint_margin
-    lev_safe = 1.0 / (LIQ_BUFFER * s + mm + 0.002)
+    lev_safe = 1.0 / (liq_buffer * s + mm + 0.002)
     lev_cap = min(settings.leverage_max, inst.max_leverage, lev_safe)
+    if max_leverage_override is not None:
+        lev_cap = min(lev_cap, max(settings.leverage_min, max_leverage_override))
     if lev_cap < settings.leverage_min:
         flags.append(f"Stop is wide ({s * 100:.1f}%): even {settings.leverage_min:g}x puts liquidation close")
         lev_cap = settings.leverage_min
@@ -138,6 +142,11 @@ def plan(
     planned_loss = notional * loss_per_notional
     profit_at_target = notional * (t - fees_rt - spread_frac - funding_cost)
     ev_eur = e_r * notional * (s + STOP_SLIPPAGE)  # E[R] times the money risked per R
+    if capital > 0 and planned_loss > capital * risk_cfg["max_risk_pct"] * 1.35:
+        flags.append(
+            f"Minimum position risks {planned_loss / capital * 100:.1f}% of capital "
+            f"(above {risk_cfg['max_risk_pct'] * 100:.0f}% profile cap)"
+        )
 
     return {
         "side": side,
@@ -148,6 +157,7 @@ def plan(
         "stop_pct": round(s * 100, 3),
         "target_pct": round(t * 100, 3),
         "liq_pct": round(liq_dist * 100, 2),
+        "liq_buffer_ratio": round(liq_dist / s, 2) if s > 0 else None,
         "rr": round(rr, 2),
         "leverage": round(leverage, 2),
         "margin_eur": round(margin, 2),
@@ -158,6 +168,7 @@ def plan(
         "worst_case_loss_eur": round(margin + notional * fees_rt, 2),
         "profit_at_target_eur": round(profit_at_target, 2),
         "roi_at_target_pct": round(profit_at_target / margin * 100, 1) if margin else None,
+        "expected_roi_pct": round(ev_eur / margin * 100, 2) if margin else None,
         "loss_at_stop_pct_of_margin": round(planned_loss / margin * 100, 1) if margin else None,
         "expected_r": round(e_r, 3),
         "ev_eur": round(ev_eur, 2),

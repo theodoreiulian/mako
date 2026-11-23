@@ -69,13 +69,19 @@ TRADFI_NAMES = {
     "XAUT": "gold price",
 }
 
-# Equity tickers for the underlying (used for the earnings calendar).
+# Equity tickers for the underlying (used for the earnings calendar & Nasdaq lookups).
 EQUITY_TICKERS = {
-    "AAPLX": "AAPL", "AMZNX": "AMZN", "COINX": "COIN", "CRCLX": "CRCL", "GOOGLX": "GOOGL",
-    "HOODX": "HOOD", "METAX": "META", "MSTRX": "MSTR", "NVDAX": "NVDA", "TSLAX": "TSLA",
-    "AMD": "AMD", "INTC": "INTC", "MRVL": "MRVL", "MU": "MU", "NBIS": "NBIS", "PLTR": "PLTR",
-    "SNDK": "SNDK",
+    "AAPLX": "AAPL", "AMZNX": "AMZN", "ANTX": "ANT", "COINX": "COIN", "CRCLX": "CRCL",
+    "EWY": "EWY", "EWZ": "EWZ", "GLDX": "GLD", "GOOGLX": "GOOGL", "HOODX": "HOOD",
+    "METAX": "META", "MSTRX": "MSTR", "NVDAX": "NVDA", "QQQX": "QQQ", "SPYX": "SPY",
+    "TSLAX": "TSLA", "AMD": "AMD", "INTC": "INTC", "MRVL": "MRVL", "MU": "MU",
+    "NBIS": "NBIS", "PLTR": "PLTR", "SNDK": "SNDK", "SOXL": "SOXL", "SOXS": "SOXS",
 }
+
+FIAT_STABLECOIN_BASES = {"USDC", "USDT", "DAI", "USDE", "PYUSD", "USDG", "RLUSD", "EURC"}
+GOLD_TOKEN_BASES = {"PAXG", "XAUT"}
+INVERSE_ETF_BASES = {"SOXS", "SQQQ"}
+LEVERAGED_PERP_BASES = {"SOXL", "SOXS"}
 
 
 @dataclass

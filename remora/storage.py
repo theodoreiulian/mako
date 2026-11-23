@@ -36,7 +36,7 @@ CREATE INDEX IF NOT EXISTS recs_status ON recs(status);
 CREATE TABLE IF NOT EXISTS crash_scans (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   started_at REAL, finished_at REAL, status TEXT,
-  scope TEXT, summary TEXT, results TEXT
+  scope TEXT, mode TEXT DEFAULT 'spot', summary TEXT, results TEXT
 );
 CREATE TABLE IF NOT EXISTS research_cache (
   ticker TEXT PRIMARY KEY,
@@ -61,6 +61,9 @@ def init() -> None:
             c.execute("ALTER TABLE recs ADD COLUMN features TEXT")
         if "strategy" not in cols:  # "scanner" (weekday) or "weekend" (Sunday reversal)
             c.execute("ALTER TABLE recs ADD COLUMN strategy TEXT DEFAULT 'scanner'")
+        crash_cols = {r[1] for r in c.execute("PRAGMA table_info(crash_scans)")}
+        if "mode" not in crash_cols:
+            c.execute("ALTER TABLE crash_scans ADD COLUMN mode TEXT DEFAULT 'spot'")
 
 
 def month_key(ts: float | None = None) -> str:
@@ -181,11 +184,11 @@ def all_recs(limit: int = 500, strategy: str | None = None) -> list[dict]:
 
 # ---------- crash dip study persistence ----------
 
-def create_crash_scan(scope: str = "core") -> int:
+def create_crash_scan(scope: str = "core", mode: str = "spot") -> int:
     with _lock, _conn() as c:
         cur = c.execute(
-            "INSERT INTO crash_scans(started_at, status, scope) VALUES (?, 'running', ?)",
-            (time.time(), scope),
+            "INSERT INTO crash_scans(started_at, status, scope, mode) VALUES (?, 'running', ?, ?)",
+            (time.time(), scope, mode),
         )
         return int(cur.lastrowid)
 
@@ -198,31 +201,46 @@ def finish_crash_scan(scan_id: int, status: str, summary: dict, results: list[di
         )
 
 
-def get_crash_scan(scan_id: int | None = None) -> dict | None:
+def get_crash_scan(scan_id: int | None = None, mode: str | None = None) -> dict | None:
     with _lock, _conn() as c:
-        if scan_id is None:
-            r = c.execute("SELECT * FROM crash_scans WHERE status='done' ORDER BY id DESC LIMIT 1").fetchone()
-        else:
+        if scan_id is not None:
             r = c.execute("SELECT * FROM crash_scans WHERE id=?", (scan_id,)).fetchone()
+        elif mode is not None:
+            r = c.execute(
+                "SELECT * FROM crash_scans WHERE status='done' AND COALESCE(mode, 'spot')=? ORDER BY id DESC LIMIT 1",
+                (mode,),
+            ).fetchone()
+        else:
+            r = c.execute("SELECT * FROM crash_scans WHERE status='done' ORDER BY id DESC LIMIT 1").fetchone()
     if not r:
         return None
+    row_mode = r["mode"] if "mode" in r.keys() and r["mode"] else "spot"
     return {
         "id": r["id"],
         "started_at": r["started_at"],
         "finished_at": r["finished_at"],
         "status": r["status"],
         "scope": r["scope"],
+        "mode": row_mode,
         "summary": json.loads(r["summary"] or "{}"),
         "results": json.loads(r["results"] or "[]"),
     }
 
 
-def list_crash_scans(limit: int = 20) -> list[dict]:
+def list_crash_scans(limit: int = 20, mode: str | None = None) -> list[dict]:
     with _lock, _conn() as c:
-        rows = c.execute(
-            "SELECT id, started_at, finished_at, status, scope FROM crash_scans ORDER BY id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        if mode is not None:
+            rows = c.execute(
+                "SELECT id, started_at, finished_at, status, scope, COALESCE(mode, 'spot') AS mode "
+                "FROM crash_scans WHERE COALESCE(mode, 'spot')=? ORDER BY id DESC LIMIT ?",
+                (mode, limit),
+            ).fetchall()
+        else:
+            rows = c.execute(
+                "SELECT id, started_at, finished_at, status, scope, COALESCE(mode, 'spot') AS mode "
+                "FROM crash_scans ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
     return [dict(r) for r in rows]
 
 

@@ -288,10 +288,16 @@ main { padding: 0 var(--gap) var(--gap); display: flex; flex-direction: column; 
 
 /* ---------- crash dips & research workbench ---------- */
 .stages-7 { grid-template-columns: repeat(7, 1fr); }
+.stages-8 { grid-template-columns: repeat(8, 1fr); }
 .crash-macro, .crash-workbench, .crash-compare { background: var(--panel); border-radius: var(--r); padding: 16px 20px; }
 .crash-portfolio:empty { display: none; }
 .crash-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px 28px; }
 .phase-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
+.mode-switch { display: inline-flex; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px; gap: 2px; }
+.mode-switch button { background: none; border: 0; padding: 4px 10px; border-radius: 4px; color: var(--mute); font-size: 11.5px; font-weight: 500; }
+.mode-switch button.on { background: var(--panel-3); color: var(--text); }
+.mode-switch button:hover:not(.on) { color: var(--text); }
+.perp-badge { font-size: 11px; color: #93c5fd; background: color-mix(in oklch, var(--blue) 22%, var(--bg)); padding: 3px 7px; border-radius: 4px; font-weight: 500; }
 .sev-pill { font: 600 11.5px/1 var(--f); padding: 4px 8px; border-radius: 4px; background: var(--bg); }
 .sev-pill.down { color: var(--down); background: var(--down-bg); }
 .sev-pill.warn-t { color: var(--warn); background: color-mix(in oklch, var(--warn) 14%, var(--bg)); }
@@ -438,8 +444,25 @@ main { padding: 0 var(--gap) var(--gap); display: flex; flex-direction: column; 
 .sector-pill button:hover { color: var(--text); }
 
 .alloc .seg.acc-seg { background: color-mix(in oklch, var(--blue) 26%, var(--bg)); color: #93c5fd; }
-#crashTableSearch { background: var(--bg); border: 0; color: var(--text); border-radius: 6px; padding: 7px 10px; width: 185px; font: inherit; }
-#crashTableSearch::placeholder { color: var(--faint); }
+#crashTableSearch, #perpTableSearch { background: var(--bg); border: 0; color: var(--text); border-radius: 6px; padding: 7px 10px; width: 185px; font: inherit; }
+#crashTableSearch::placeholder, #perpTableSearch::placeholder { color: var(--faint); }
+.tier-pill.st { color: var(--up); background: var(--up-bg); }
+.tier-pill.tt { color: #7dd3fc; background: color-mix(in oklch, var(--blue) 22%, var(--bg)); }
+.tier-pill.wt { color: var(--warn); background: color-mix(in oklch, var(--warn) 14%, var(--bg)); }
+.tier-pill.ne { color: var(--faint); background: var(--bg); }
+.p-row-perp { grid-template-columns: 155px 28px 1fr 30px; }
+.p-dir { font-size: 11px; font-weight: 600; text-align: center; }
+.ls-cmp tr.ls-best td { color: var(--text); font-weight: 500; }
+.ls-cmp tr.dim td { color: var(--faint); }
+.perp-pf { display: flex; flex-direction: column; gap: 14px; align-items: stretch; }
+.pf-top { display: grid; grid-template-columns: minmax(180px, 240px) 1fr; gap: 24px; align-items: center; }
+.perp-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
+.perp-card { background: var(--panel-2); border-radius: 6px; padding: 12px 14px; border-left: 3px solid var(--panel-3); cursor: pointer; display: flex; flex-direction: column; gap: 10px; transition: background 0.15s; }
+.perp-card:hover { background: var(--panel-3); }
+.perp-card.long { border-left-color: var(--up); }
+.perp-card.short { border-left-color: var(--down); }
+.perp-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.perp-card-terms > div { background: var(--panel); }
 .row-acts { display: flex; justify-content: flex-end; gap: 4px; }
 .mini-btn { background: var(--panel-3); border: 0; color: var(--text); padding: 3px 7px; border-radius: 4px; font-size: 11px; }
 .mini-btn:hover { background: var(--blue); color: #fff; }
@@ -456,9 +479,10 @@ main { padding: 0 var(--gap) var(--gap); display: flex; flex-direction: column; 
 }
 @media (max-width: 1100px) {
   .panel, .wb-main-grid { grid-template-columns: 1fr; }
-  .stages, .stages-7 { grid-template-columns: repeat(4, 1fr); }
+  .stages, .stages-7, .stages-8 { grid-template-columns: repeat(4, 1fr); }
   .cols2, .cases { grid-template-columns: 1fr; }
   .views { margin-left: 0; }
+  .pf-top { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
   :root { --bar-h: 96px; }

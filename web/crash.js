@@ -1,4 +1,12 @@
-// Remora Crash Dips & Spot xStocks Research Workbench (vanilla ES module, zero build step).
+// Remora Crash Dips & Spot xStocks / Perpetuals Research Workbench (vanilla ES module, zero build step).
+import {
+  drawPerpChart,
+  mountPerpBoard,
+  renderAllPerps,
+  renderPerpMacroSection,
+  renderPerpWorkbench,
+  updatePerpCatalogDatalist,
+} from "/static/crash_perps.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -13,6 +21,17 @@ const CRASH_STAGE_LABELS = {
   score: "6-pillar score",
   ai: "AI synthesis",
   portfolio: "Spot basket",
+};
+
+const PERP_STAGE_LABELS = {
+  macro: "Macro & F&G",
+  universe: "All perpetuals",
+  candles: "1d / 4h / 1h bars",
+  positioning: "Funding, OI & L/S",
+  fundamentals: "Fin / CG / news",
+  score: "7-pillar L/S size",
+  ai: "AI synthesis",
+  portfolio: "L/S book",
 };
 
 const TIER_META = {
@@ -34,7 +53,9 @@ const QUICK_TICKERS = ["NVDA", "TSM", "MSFT", "AVGO", "GOOGL", "META", "PLTR", "
 
 const cstate = {
   inited: false,
+  mode: "spot", // "spot" | "perps"
   running: false,
+  runningMode: null,
   status: null,
   macro: null,
   scan: null,
@@ -52,13 +73,32 @@ const cstate = {
   compare: [],
   scope: "core",
   capitalEur: 1000,
+  perps: {
+    macro: null,
+    scan: null,
+    rows: [],
+    catalog: [],
+    filters: { tier: "recommended", cls: "any", group: null, q: "" },
+    sort: { key: "rank", asc: true },
+    open: new Set(),
+    sideView: {},
+    research: null,
+    researchLoading: false,
+    researchError: null,
+    researchTab: "derivs",
+    researchChartTf: "4h",
+    compare: [],
+    capitalEur: 200,
+    riskProfile: "growth",
+    maxPositions: 4,
+  },
 };
 
 // ---------- formatting ----------
 function fmtPx(x) {
   if (x == null || isNaN(x)) return "–";
   const a = Math.abs(x);
-  const d = a >= 1000 ? 1 : a >= 100 ? 2 : a >= 1 ? 2 : 4;
+  const d = a >= 1000 ? 1 : a >= 100 ? 2 : a >= 1 ? 3 : a >= 0.01 ? 5 : 8;
   return "$" + Number(x).toLocaleString("en-US", { minimumFractionDigits: Math.min(d, 2), maximumFractionDigits: d });
 }
 const fmtNum = (x, d = 1) => (x == null || isNaN(x) ? "–" : Number(x).toFixed(d));
@@ -98,10 +138,12 @@ function connectCrashSSE() {
   const es = new EventSource("/api/crash/events");
   es.onmessage = (m) => {
     const ev = JSON.parse(m.data);
+    const evMode = ev.mode || cstate.runningMode || cstate.mode || "spot";
     if (ev.type === "stage") {
+      cstate.runningMode = evMode;
       cstate.stages[ev.stage] = { ...(cstate.stages[ev.stage] || {}), ...ev };
       $("#crashRail").hidden = false;
-      setCrashRunning(true);
+      setCrashRunning(true, evMode);
       renderCrashRail();
     } else if (ev.type === "progress") {
       cstate.stages[ev.stage] = {
@@ -115,9 +157,9 @@ function connectCrashSSE() {
     } else if (ev.type === "log") {
       crashRailLog(ev.msg, ev.level);
     } else if (ev.type === "done") {
-      crashRailLog(`Crash dip scan finished in ${ev.elapsed}s`);
+      crashRailLog(`${evMode === "perps" ? "Perpetuals" : "Crash dip"} scan finished in ${ev.elapsed}s`);
       setCrashRunning(false);
-      loadCrashLatest();
+      loadCrashLatest(evMode);
       loadCrashStatus();
       setTimeout(() => {
         if (!cstate.running) $("#crashRail").hidden = true;
@@ -135,34 +177,53 @@ function crashRailLog(msg, level) {
 }
 
 function renderCrashRail() {
-  const order = cstate.status?.stage_order || Object.keys(CRASH_STAGE_LABELS);
+  const activeMode = cstate.runningMode || cstate.mode;
+  const isPerps = activeMode === "perps";
+  const order = isPerps
+    ? cstate.status?.perp_stage_order || Object.keys(PERP_STAGE_LABELS)
+    : cstate.status?.spot_stage_order || Object.keys(CRASH_STAGE_LABELS);
+  const labels = isPerps ? PERP_STAGE_LABELS : CRASH_STAGE_LABELS;
   const el = $("#crashStages");
   if (!el) return;
+  el.className = `stages ${isPerps ? "stages-8" : "stages-7"}`;
   el.innerHTML = order
     .map((k) => {
       const s = cstate.stages[k] || { status: "pending", done: 0, total: 0 };
       const pct = s.status === "done" ? 100 : s.total ? Math.min(100, (s.done / s.total) * 100) : 0;
       const right = s.status === "skipped" ? "skipped" : s.total ? `${s.done}/${s.total}` : "";
-      return `<li class="stage ${s.status}"><div class="t"><span>${CRASH_STAGE_LABELS[k] || k}</span><span>${right}</span></div><div class="track"><i style="width:${pct}%"></i></div></li>`;
+      return `<li class="stage ${s.status}"><div class="t"><span>${labels[k] || k}</span><span>${right}</span></div><div class="track"><i style="width:${pct}%"></i></div></li>`;
     })
     .join("");
 }
 
-function setCrashRunning(on) {
+function setCrashRunning(on, mode = null) {
   cstate.running = on;
+  cstate.runningMode = on ? (mode || cstate.runningMode || cstate.mode) : null;
   const b = $("#crashScanBtn");
   if (b) {
     b.classList.toggle("running", on);
     $(".scan-label", b).textContent = on ? "Scanning dips… (cancel)" : "Scan crash dips";
+  }
+  const pb = $("#perpScanBtn");
+  if (pb) {
+    pb.classList.toggle("running", on);
+    $(".scan-label", pb).textContent = on ? "Scanning perps… (cancel)" : "Scan all perpetuals";
   }
 }
 
 async function loadCrashStatus() {
   try {
     cstate.status = await api("/api/crash/status");
-    cstate.scope = cstate.status.settings?.crash_scan_scope || "core";
-    cstate.capitalEur = cstate.status.settings?.spot_capital_eur || 1000;
-    setCrashRunning(cstate.status.running);
+    const st = cstate.status.settings || {};
+    cstate.scope = st.crash_scan_scope || "core";
+    cstate.capitalEur = st.spot_capital_eur || 1000;
+    cstate.perps.capitalEur = st.capital_eur || 200;
+    cstate.perps.riskProfile = st.risk_profile || "growth";
+    cstate.perps.maxPositions = st.max_positions || 4;
+    if (st.crash_mode === "spot" || st.crash_mode === "perps") {
+      cstate.mode = st.crash_mode;
+    }
+    setCrashRunning(cstate.status.running, cstate.status.running_mode);
     if (cstate.status.running && cstate.status.stages) {
       cstate.stages = cstate.status.stages;
       $("#crashRail").hidden = false;
@@ -173,47 +234,161 @@ async function loadCrashStatus() {
   }
 }
 
-async function loadCrashLatest() {
+async function loadCrashLatest(mode = cstate.mode) {
   try {
-    const { scan } = await api("/api/crash/latest");
-    cstate.scan = scan;
-    cstate.rows = scan ? scan.results || [] : [];
-    if (scan?.summary?.macro) cstate.macro = scan.summary.macro;
-    renderAllCrash();
+    const { scan } = await api(`/api/crash/latest?mode=${encodeURIComponent(mode)}`);
+    if (mode === "perps") {
+      cstate.perps.scan = scan;
+      cstate.perps.rows = scan ? scan.results || [] : [];
+      if (scan?.summary?.macro) cstate.perps.macro = scan.summary.macro;
+      if (cstate.mode === "perps") renderActiveCrashView();
+    } else {
+      cstate.scan = scan;
+      cstate.rows = scan ? scan.results || [] : [];
+      if (scan?.summary?.macro) cstate.macro = scan.summary.macro;
+      if (cstate.mode === "spot") renderActiveCrashView();
+    }
   } catch {
     // ignore
   }
 }
 
-async function loadCrashMacro(refresh = false) {
+async function loadCrashMacro(refresh = false, mode = cstate.mode) {
   try {
-    const { macro } = await api(`/api/crash/macro${refresh ? "?refresh=true" : ""}`);
-    cstate.macro = macro;
-    renderMacroSection();
+    const q = new URLSearchParams({ mode });
+    if (refresh) q.set("refresh", "true");
+    const { macro } = await api(`/api/crash/macro?${q.toString()}`);
+    if (mode === "perps") {
+      cstate.perps.macro = macro;
+      if (cstate.mode === "perps") renderPerpMacroSection(perpCtx());
+    } else {
+      cstate.macro = macro;
+      if (cstate.mode === "spot") renderMacroSection();
+    }
   } catch {
     // ignore
   }
 }
 
-async function loadCrashCatalog() {
+async function loadCrashCatalog(mode = cstate.mode) {
   try {
-    const data = await api("/api/crash/catalog");
-    cstate.catalog = data.items || [];
-    updateCatalogDatalist();
+    const data = await api(`/api/crash/catalog?mode=${encodeURIComponent(mode)}`);
+    if (mode === "perps") {
+      cstate.perps.catalog = data.items || [];
+      updatePerpCatalogDatalist(cstate.perps.catalog);
+    } else {
+      cstate.catalog = data.items || [];
+      updateCatalogDatalist();
+    }
   } catch {
     // ignore
   }
+}
+
+function renderModeSwitchHtml() {
+  return `<div class="mode-switch" role="group" aria-label="Trading mode">
+    <button type="button" data-cmode="spot" class="${cstate.mode === "spot" ? "on" : ""}">Spot xStocks (0x)</button>
+    <button type="button" data-cmode="perps" class="${cstate.mode === "perps" ? "on" : ""}">Perpetual Contracts (All Kraken)</button>
+  </div>`;
+}
+
+async function switchCrashMode(nextMode) {
+  if (nextMode !== "spot" && nextMode !== "perps") return;
+  if (cstate.mode === nextMode) return;
+  cstate.mode = nextMode;
+  try {
+    localStorage.setItem("remora_crash_mode", nextMode);
+  } catch {
+    // ignore
+  }
+  api("/api/settings", { method: "POST", body: JSON.stringify({ crash_mode: nextMode }) }).catch(() => {});
+  mountActiveBoard();
+  renderActiveCrashView();
+  if (nextMode === "perps") {
+    const tasks = [];
+    if (!cstate.perps.scan) tasks.push(loadCrashLatest("perps"));
+    if (!cstate.perps.macro) tasks.push(loadCrashMacro(false, "perps"));
+    if (!cstate.perps.catalog.length) tasks.push(loadCrashCatalog("perps"));
+    if (tasks.length) await Promise.all(tasks);
+  } else {
+    const tasks = [];
+    if (!cstate.scan) tasks.push(loadCrashLatest("spot"));
+    if (!cstate.macro) tasks.push(loadCrashMacro(false, "spot"));
+    if (!cstate.catalog.length) tasks.push(loadCrashCatalog("spot"));
+    if (tasks.length) await Promise.all(tasks);
+  }
+}
+
+function bindCommonModeSwitch() {
+  $$("[data-cmode]").forEach((b) =>
+    b.addEventListener("click", () => {
+      switchCrashMode(b.dataset.cmode);
+    })
+  );
+}
+
+async function runPerpResearch(rawSymbol, { refresh = false, ai = false } = {}) {
+  const sym = String(rawSymbol || "").trim().toUpperCase();
+  if (!sym) return;
+  const ps = cstate.perps;
+  ps.researchLoading = true;
+  ps.researchError = null;
+  renderPerpWorkbench(perpCtx());
+  try {
+    const q = new URLSearchParams({ mode: "perps" });
+    if (refresh) q.set("refresh", "true");
+    if (ai) q.set("ai", "true");
+    const { research } = await api(`/api/crash/research/${encodeURIComponent(sym)}?${q.toString()}`);
+    ps.research = research;
+    ps.researchLoading = false;
+    renderPerpWorkbench(perpCtx());
+    drawPerpChart(`pwbChart_${research.symbol}`, research, ps.researchChartTf, ps.sideView[research.symbol]);
+  } catch (e) {
+    ps.researchLoading = false;
+    ps.researchError = e.message || "Perpetual contract lookup failed";
+    renderPerpWorkbench(perpCtx());
+  }
+}
+
+function perpCtx() {
+  return {
+    cstate,
+    renderModeSwitchHtml,
+    bindCommonModeSwitch,
+    runPerpResearch,
+    onRefreshMacro: (refresh) => loadCrashMacro(refresh, "perps"),
+    onCancelScan: async () => {
+      await api("/api/crash/scan/cancel", { method: "POST" }).catch(() => {});
+      setCrashRunning(false);
+    },
+    onStartPerpScan: async () => {
+      cstate.stages = {};
+      cstate.runningMode = "perps";
+      $("#crashRail").hidden = false;
+      renderCrashRail();
+      crashRailLog("Starting full Kraken Perpetuals crash analysis across all ~196 contracts…");
+      try {
+        await api("/api/crash/scan", {
+          method: "POST",
+          body: JSON.stringify({
+            mode: "perps",
+            capital_eur: cstate.perps.capitalEur,
+            risk_profile: cstate.perps.riskProfile,
+          }),
+        });
+        setCrashRunning(true, "perps");
+      } catch (e) {
+        crashRailLog(e.message, "warn");
+      }
+    },
+  };
 }
 
 // ---------- skeleton & rendering ----------
-function mountSkeleton() {
-  const root = $("#crashView");
-  root.innerHTML = `
-    <section class="crash-macro" id="crashMacro"><p class="muted">Loading live crash macro telemetry…</p></section>
-    <section class="crash-workbench" id="crashWorkbench"></section>
-    <section class="crash-compare" id="crashCompare" hidden></section>
-    <section class="crash-portfolio" id="crashPortfolio"></section>
-    <section class="board" id="crashBoard">
+function mountSpotBoard() {
+  const board = $("#crashBoard");
+  if (!board) return;
+  board.innerHTML = `
       <div class="filters" id="crashFilters">
         <div class="chips" data-cfilter="tier">
           <button data-v="actionable" class="on">Actionable</button>
@@ -257,11 +432,30 @@ function mountSkeleton() {
         </table>
         <div class="empty" id="crashEmpty" hidden></div>
       </div>
-    </section>
-    <footer class="foot" id="crashFoot"></footer>
   `;
   bindBoardEvents();
-  renderWorkbench();
+}
+
+function mountActiveBoard() {
+  if (cstate.mode === "perps") {
+    mountPerpBoard(perpCtx());
+  } else {
+    mountSpotBoard();
+  }
+}
+
+function mountSkeleton() {
+  const root = $("#crashView");
+  root.innerHTML = `
+    <section class="crash-macro" id="crashMacro"><p class="muted">Loading live crash macro telemetry…</p></section>
+    <section class="crash-workbench" id="crashWorkbench"></section>
+    <section class="crash-compare" id="crashCompare" hidden></section>
+    <section class="crash-portfolio" id="crashPortfolio"></section>
+    <section class="board" id="crashBoard"></section>
+    <footer class="foot" id="crashFoot"></footer>
+  `;
+  mountActiveBoard();
+  renderActiveCrashView();
 }
 
 function renderAllCrash() {
@@ -271,6 +465,14 @@ function renderAllCrash() {
   renderSpotPortfolio();
   renderCrashTable();
   renderCrashFoot();
+}
+
+function renderActiveCrashView() {
+  if (cstate.mode === "perps") {
+    renderAllPerps(perpCtx());
+  } else {
+    renderAllCrash();
+  }
 }
 
 // ---------- Macro & 11-Sector Heatmap ----------
@@ -283,7 +485,8 @@ function renderMacroSection() {
   const cov = sm?.coverage || {};
 
   if (!m) {
-    el.innerHTML = `<div class="crash-top"><div class="ctx-lead"><h1>Crash Dips &amp; Spot xStocks</h1><p>Loading S&amp;P 500, Nasdaq, SOX, Cboe VIX, US Treasury curve, and 11 S&amp;P sectors…</p></div>${renderScanControls()}</div>`;
+    el.innerHTML = `<div class="crash-top"><div class="ctx-lead"><div class="phase-row">${renderModeSwitchHtml()}<span class="spot-badge">Spot xStocks · 0x Leverage</span></div><h1>Crash Dips &amp; Spot xStocks</h1><p>Loading S&amp;P 500, Nasdaq, SOX, Cboe VIX, US Treasury curve, and 11 S&amp;P sectors…</p></div>${renderScanControls()}</div>`;
+    bindCommonModeSwitch();
     bindMacroControls();
     return;
   }
@@ -348,6 +551,7 @@ function renderMacroSection() {
     <div class="crash-top">
       <div class="ctx-lead">
         <div class="phase-row">
+          ${renderModeSwitchHtml()}
           <span class="sev-pill ${sevCls}">Crash Severity ${sev}/100</span>
           <span class="phase-tag">${esc(d.phase || "Live Regime")}</span>
           <span class="spot-badge">Spot xStocks · 0x Leverage</span>
@@ -382,6 +586,7 @@ function renderMacroSection() {
       ${eventsHtml ? `<div class="drv-cal"><b>Upcoming macro calendar:</b> <ul>${eventsHtml}</ul></div>` : ""}
     </details>
   `;
+  bindCommonModeSwitch();
   bindMacroControls();
 }
 
@@ -430,15 +635,16 @@ function bindMacroControls() {
         return;
       }
       cstate.stages = {};
+      cstate.runningMode = "spot";
       $("#crashRail").hidden = false;
       renderCrashRail();
       crashRailLog("Starting top-down crash dip scan…");
       try {
         await api("/api/crash/scan", {
           method: "POST",
-          body: JSON.stringify({ scope: cstate.scope, spot_capital_eur: cstate.capitalEur }),
+          body: JSON.stringify({ mode: "spot", scope: cstate.scope, spot_capital_eur: cstate.capitalEur }),
         });
-        setCrashRunning(true);
+        setCrashRunning(true, "spot");
       } catch (e) {
         crashRailLog(e.message, "warn");
       }
@@ -1368,18 +1574,48 @@ function drawDailyChart(svgId, rec, range = "6M") {
 export async function initCrash() {
   if (cstate.inited) return;
   cstate.inited = true;
+  try {
+    const saved = localStorage.getItem("remora_crash_mode");
+    if (saved === "spot" || saved === "perps") cstate.mode = saved;
+  } catch {
+    // ignore
+  }
   mountSkeleton();
   connectCrashSSE();
-  await Promise.all([loadCrashStatus(), loadCrashLatest(), loadCrashCatalog()]);
-  if (!cstate.macro) {
-    await loadCrashMacro(false);
+  await loadCrashStatus();
+  mountActiveBoard();
+  const m = cstate.mode;
+  await Promise.all([loadCrashLatest(m), loadCrashCatalog(m)]);
+  if (m === "perps") {
+    if (!cstate.perps.macro) await loadCrashMacro(false, "perps");
+    else renderPerpMacroSection(perpCtx());
   } else {
-    renderMacroSection();
+    if (!cstate.macro) await loadCrashMacro(false, "spot");
+    else renderMacroSection();
   }
   window.addEventListener("resize", () => {
-    if (cstate.research) drawDailyChart(`wbChart_${cstate.research.underlying}`, cstate.research, cstate.researchRange);
-    cstate.rows.filter((r) => cstate.open.has(r.underlying)).forEach((r) => drawDailyChart(`rowChart_${r.underlying}`, r, "6M"));
+    if (cstate.mode === "perps") {
+      const ps = cstate.perps;
+      if (ps.research) drawPerpChart(`pwbChart_${ps.research.symbol}`, ps.research, ps.researchChartTf, ps.sideView[ps.research.symbol]);
+      ps.rows.filter((r) => ps.open.has(r.symbol)).forEach((r) => drawPerpChart(`prowChart_${r.symbol}`, r, "4h", ps.sideView[r.symbol]));
+    } else {
+      if (cstate.research) drawDailyChart(`wbChart_${cstate.research.underlying}`, cstate.research, cstate.researchRange);
+      cstate.rows.filter((r) => cstate.open.has(r.underlying)).forEach((r) => drawDailyChart(`rowChart_${r.underlying}`, r, "6M"));
+    }
   });
+}
+
+export function onCrashSettingsUpdated(settings) {
+  if (!settings) return;
+  cstate.scope = settings.crash_scan_scope || cstate.scope;
+  cstate.capitalEur = settings.spot_capital_eur || cstate.capitalEur;
+  cstate.perps.capitalEur = settings.capital_eur || cstate.perps.capitalEur;
+  cstate.perps.riskProfile = settings.risk_profile || cstate.perps.riskProfile;
+  cstate.perps.maxPositions = settings.max_positions || cstate.perps.maxPositions;
+  if (cstate.inited) {
+    if (cstate.mode === "perps") renderPerpMacroSection(perpCtx());
+    else renderMacroSection();
+  }
 }
 
 export function onCrashViewShown() {
@@ -1387,10 +1623,20 @@ export function onCrashViewShown() {
     initCrash();
     return;
   }
-  if (cstate.research) {
-    requestAnimationFrame(() => drawDailyChart(`wbChart_${cstate.research.underlying}`, cstate.research, cstate.researchRange));
+  if (cstate.mode === "perps") {
+    const ps = cstate.perps;
+    if (ps.research) {
+      requestAnimationFrame(() => drawPerpChart(`pwbChart_${ps.research.symbol}`, ps.research, ps.researchChartTf, ps.sideView[ps.research.symbol]));
+    }
+    ps.rows.filter((r) => ps.open.has(r.symbol)).forEach((r) => {
+      requestAnimationFrame(() => drawPerpChart(`prowChart_${r.symbol}`, r, "4h", ps.sideView[r.symbol]));
+    });
+  } else {
+    if (cstate.research) {
+      requestAnimationFrame(() => drawDailyChart(`wbChart_${cstate.research.underlying}`, cstate.research, cstate.researchRange));
+    }
+    cstate.rows.filter((r) => cstate.open.has(r.underlying)).forEach((r) => {
+      requestAnimationFrame(() => drawDailyChart(`rowChart_${r.underlying}`, r, "6M"));
+    });
   }
-  cstate.rows.filter((r) => cstate.open.has(r.underlying)).forEach((r) => {
-    requestAnimationFrame(() => drawDailyChart(`rowChart_${r.underlying}`, r, "6M"));
-  });
 }

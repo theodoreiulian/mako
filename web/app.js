@@ -1,5 +1,5 @@
 // Remora UI: the Sunday trades page plus the Crash dips view. Vanilla ES module, no build step.
-import { initCrash, onCrashViewShown } from "/static/crash.js";
+import { initCrash, onCrashSettingsUpdated, onCrashViewShown } from "/static/crash.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -32,6 +32,7 @@ const SETTINGS_FORM = [
   ["Money", [
     ["capital_eur", "Capital (€)", "number"], ["margin_min_eur", "Min margin per trade (€)", "number"], ["margin_max_eur", "Max margin per trade (€)", "number"],
     ["leverage_min", "Min leverage", "number"], ["leverage_max", "Max leverage", "number"],
+    ["max_positions", "Max open positions", "number", "Used by the perpetuals crash book"],
     ["risk_profile", "Risk profile", ["conservative", "balanced", "growth"], "growth = ¼ Kelly, ≤3% of capital lost per stop"],
     ["max_portfolio_margin_pct", "Max share of capital as margin", "number"],
   ]],
@@ -228,6 +229,7 @@ function bind() {
     for (const [, fields] of SETTINGS_FORM) for (const [key] of fields) patch[key] = fd.get(key);
     state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify(patch) });
     openDrawer(false);
+    onCrashSettingsUpdated(state.settings);
     await renderWeekend(true);  // re-size the positions with the new settings
   });
   $$(".view").forEach((b) => b.addEventListener("click", () => {

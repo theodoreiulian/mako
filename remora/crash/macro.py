@@ -13,6 +13,7 @@ import numpy as np
 
 from ..analysis import indicators as ind
 from ..net import Fetcher, safe
+from ..sources import kraken as kraken_fut
 from ..sources import market as market_src
 
 NASDAQ_API = "https://api.nasdaq.com/api"
@@ -415,3 +416,183 @@ async def analyze_macro(f: Fetcher) -> dict:
         "_spy_closes": np.array([r["c"] for r in spy_series], dtype=float) if spy_series else np.array([], dtype=float),
         "_spy_dates": [r["date"] for r in spy_series],
     }
+
+
+_PULSE_SYMBOLS = [
+    ("PF_XBTUSD", "BTC", "Bitcoin"),
+    ("PF_ETHUSD", "ETH", "Ethereum"),
+    ("PF_SOLUSD", "SOL", "Solana"),
+    ("PF_SPYXUSD", "SPYx", "S&P 500 Perp"),
+    ("PF_QQQXUSD", "QQQx", "Nasdaq 100 Perp"),
+    ("PF_NVDAXUSD", "NVDAx", "Nvidia Perp"),
+    ("PF_XAUUSD", "XAU", "Gold Perp"),
+    ("PF_WTIOILUSD", "WTIOIL", "WTI Crude Perp"),
+]
+
+
+def _summarize_perp_pulse(tickers: dict[str, dict]) -> dict:
+    """Summarize live Kraken perpetual breadth, funding skew, and key benchmark marks."""
+    contracts: dict[str, dict] = {}
+    for sym, disp, lbl in _PULSE_SYMBOLS:
+        tk = tickers.get(sym)
+        if not tk:
+            continue
+        mark = _num(tk.get("markPrice") or tk.get("last"))
+        chg24 = _num(tk.get("change24h"))
+        fund_h = _num(tk.get("relativeFundingRate"))
+        vol_usd = _num(tk.get("volumeQuote")) or 0.0
+        contracts[sym] = {
+            "symbol": sym,
+            "display": disp,
+            "label": lbl,
+            "price": round(mark, 4) if mark is not None else None,
+            "chg_24h_pct": round(chg24, 2) if chg24 is not None else None,
+            "funding_8h_pct": round(fund_h * 8 * 100, 4) if fund_h is not None else None,
+            "volume_usd": round(vol_usd, 0),
+        }
+
+    chgs: list[float] = []
+    funds_8h: list[float] = []
+    total_vol = 0.0
+    total_oi = 0.0
+    total_perps = 0
+    for sym, tk in tickers.items():
+        if not sym.startswith(("PF_", "PI_")):
+            continue
+        if any(st in sym for st in ("USDC", "USDT", "DAI", "USDE", "PYUSD", "USDG")):
+            continue
+        total_perps += 1
+        vol = _num(tk.get("volumeQuote")) or 0.0
+        mark = _num(tk.get("markPrice") or tk.get("last")) or 0.0
+        oi_usd = (_num(tk.get("openInterest")) or 0.0) * mark
+        total_vol += vol
+        total_oi += oi_usd
+        if vol >= 50_000:
+            c24 = _num(tk.get("change24h"))
+            fh = _num(tk.get("relativeFundingRate"))
+            if c24 is not None:
+                chgs.append(c24)
+            if fh is not None:
+                funds_8h.append(fh * 8 * 100)
+
+    n_liq = len(chgs)
+    pct_green = round(sum(1 for x in chgs if x > 0) / n_liq * 100.0, 1) if n_liq else 50.0
+    pct_neg_fund = round(sum(1 for x in funds_8h if x < 0) / len(funds_8h) * 100.0, 1) if funds_8h else 50.0
+    return {
+        "contracts": contracts,
+        "total_perps": total_perps,
+        "liquid_perps": n_liq,
+        "pct_green_24h": pct_green,
+        "pct_red_24h": round(100.0 - pct_green, 1),
+        "median_chg_24h_pct": round(float(np.median(chgs)), 2) if chgs else 0.0,
+        "median_funding_8h_pct": round(float(np.median(funds_8h)), 4) if funds_8h else 0.0,
+        "pct_negative_funding": pct_neg_fund,
+        "total_volume_24h_usd": round(total_vol, 0),
+        "total_oi_usd": round(total_oi, 0),
+    }
+
+
+def classify_perp_sub_regime(macro_data: dict, fng: dict, perp_pulse: dict, btc_7d_pct: float | None = None) -> dict:
+    """Classify the live crash sub-regime for leveraged perpetual positioning & sizing."""
+    diag = macro_data.get("diagnosis") or {}
+    bm = macro_data.get("benchmarks") or {}
+    vix_c = (macro_data.get("vix") or {}).get("close") or 20.0
+    sev = diag.get("severity_score") or 0
+    qqq_dd = (bm.get("QQQ") or {}).get("dd_from_peak") or 0.0
+    fng_val = fng.get("value") if isinstance(fng, dict) else None
+
+    cts = (perp_pulse or {}).get("contracts") or {}
+    spy_24h = (cts.get("PF_SPYXUSD") or {}).get("chg_24h_pct")
+    qqq_24h = (cts.get("PF_QQQXUSD") or {}).get("chg_24h_pct")
+    btc_24h = (cts.get("PF_XBTUSD") or {}).get("chg_24h_pct")
+    spy_24h_v = spy_24h if spy_24h is not None else ((bm.get("SPY") or {}).get("ret_1d") or 0.0)
+    qqq_24h_v = qqq_24h if qqq_24h is not None else ((bm.get("QQQ") or {}).get("ret_1d") or 0.0)
+    btc_24h_v = btc_24h if btc_24h is not None else 0.0
+    btc_7d_v = btc_7d_pct if btc_7d_pct is not None else 0.0
+
+    is_high_crash = sev >= 60 or vix_c >= 28.0 or qqq_dd <= -15.0
+    is_live_rebound = qqq_24h_v >= 2.5 or spy_24h_v >= 1.8 or btc_24h_v >= 4.0
+
+    if is_high_crash and is_live_rebound:
+        sub = "relief_snapback"
+        label = "Phase 2b: Crash Relief Snapback & Short-Squeeze Volatility"
+        stance = (
+            "Avoid chasing extended +15-30% intraday rips into resistance; favor lagging oversold longs with "
+            "negative funding and fade overextended weak/crowded-long dead-cat bounces."
+        )
+        liq_buffer = 2.0
+        vol_lev_factor = 1.0
+        short_fade_bonus = True
+    elif vix_c >= 32.0 or sev >= 70:
+        sub = "active_capitulation"
+        label = "Phase 2a: Active Capitulation & Forced De-risking"
+        stance = (
+            "Respect trend breakdowns on weak/leveraged contracts; scale selectively into capitulated longs "
+            "at structural support with negative funding and wide volatility stops."
+        )
+        liq_buffer = 2.1
+        vol_lev_factor = 0.85
+        short_fade_bonus = False
+    elif (fng_val is not None and fng_val <= 25) or btc_7d_v <= -10.0:
+        sub = "crypto_washout"
+        label = "Crypto Extreme-Fear Washout"
+        stance = (
+            "Crypto sentiment washed out while TradFi VIX stays contained; favor BTC/major squeeze longs "
+            "on negative funding and fade weak high-FDV altcoin dead-cat bounces."
+        )
+        liq_buffer = 1.9
+        vol_lev_factor = 0.90
+        short_fade_bonus = False
+    elif vix_c >= 22.0 or sev >= 45:
+        sub = "high_vol_correction"
+        label = "High-Volatility Correction"
+        stance = "Selective long/short perpetual positioning with volatility-scaled leverage and strict stops."
+        liq_buffer = 1.8
+        vol_lev_factor = 0.95
+        short_fade_bonus = False
+    else:
+        sub = "normal"
+        label = "Normal / Post-Bounce Stabilization"
+        stance = "Standard two-sided perpetual selection driven by funding carry, technical trend, and catalysts."
+        liq_buffer = 1.6
+        vol_lev_factor = 1.0
+        short_fade_bonus = False
+
+    return {
+        "sub_regime": sub,
+        "label": label,
+        "stance": stance,
+        "liq_buffer": liq_buffer,
+        "vol_lev_factor": vol_lev_factor,
+        "short_fade_bonus": short_fade_bonus,
+        "live_spy_24h_pct": round(spy_24h_v, 2),
+        "live_qqq_24h_pct": round(qqq_24h_v, 2),
+        "live_btc_24h_pct": round(btc_24h_v, 2),
+    }
+
+
+async def analyze_perp_macro(f: Fetcher, kraken_tickers: dict[str, dict] | None = None) -> dict:
+    """Gather top-down TradFi crash telemetry + live crypto/perp regime for Kraken Perpetuals."""
+    tasks = [
+        analyze_macro(f),
+        safe(market_src.fear_greed(f), {}, "fear_greed"),
+        safe(market_src.global_stats(f), {}, "global_stats"),
+    ]
+    if kraken_tickers is None:
+        tasks.append(safe(kraken_fut.get_tickers(f), {}, "kraken_tickers"))
+
+    res = await asyncio.gather(*tasks)
+    base_macro = res[0]
+    fng = res[1] or {}
+    gstats = res[2] or {}
+    tks = kraken_tickers if kraken_tickers is not None else (res[3] or {})
+
+    pulse = _summarize_perp_pulse(tks)
+    regime = classify_perp_sub_regime(base_macro, fng, pulse)
+
+    out = dict(base_macro)
+    out["fng"] = fng
+    out["global_crypto"] = gstats
+    out["perp_pulse"] = pulse
+    out["perp_regime"] = regime
+    return out

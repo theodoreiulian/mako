@@ -87,6 +87,7 @@ class Settings:
     spot_capital_eur: float = 1000.0
     spot_fee_pct: float = 0.0026  # Kraken Spot taker / Convert estimate (0.26%)
     crash_scan_scope: str = "core"  # "core" (~80 flagship liquid xStocks) | "all" (all Kraken spot xStocks)
+    crash_mode: str = "spot"  # "spot" (Spot xStocks) | "perps" (All Kraken Perpetual Contracts)
 
     # AI
     llm_enabled: bool = True
@@ -146,8 +147,11 @@ def update_settings(s: Settings, patch: dict, persist: bool = True) -> Settings:
     data["leverage_max"] = max(data["leverage_min"], data["leverage_max"])
     data["spot_capital_eur"] = max(25.0, data["spot_capital_eur"])
     data["spot_fee_pct"] = max(0.0, min(0.05, data["spot_fee_pct"]))
+    data["max_positions"] = max(1, min(12, data["max_positions"]))
     if data["crash_scan_scope"] not in ("core", "all"):
         data["crash_scan_scope"] = "core"
+    if data["crash_mode"] not in ("spot", "perps"):
+        data["crash_mode"] = "spot"
     if data["risk_profile"] not in RISK_PROFILES:
         data["risk_profile"] = "growth"
     if data["region"] not in ("eu", "intl"):
