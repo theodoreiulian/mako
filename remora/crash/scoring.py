@@ -745,7 +745,9 @@ def _build_narrative(
 
     bulls, bears = [], []
     if dd52 is not None and dd52 <= -12:
-        bulls.append(f"Meaningful valuation reset: {dd52:.1f}% off 52-week peak ({r1w:+.1f}% in crash week)")
+        # r1w is None for very short histories (e.g. 5-bar new listings) even when dd52 is set
+        crash_wk = f" ({r1w:+.1f}% in crash week)" if r1w is not None else ""
+        bulls.append(f"Meaningful valuation reset: {dd52:.1f}% off 52-week peak{crash_wk}")
     if rsi14 is not None and rsi14 <= 35:
         bulls.append(f"Technically capitulated at daily RSI-14 = {rsi14}" + (f" with {tech['vol_ratio']}x volume spike" if (tech.get("vol_ratio") or 0) >= 1.5 else ""))
     if fin.get("gross_margin_pct") and fin["gross_margin_pct"] >= 50:
@@ -755,7 +757,9 @@ def _build_narrative(
     if fin.get("fcf_margin_pct") and fin["fcf_margin_pct"] >= 15:
         bulls.append(f"Strong cash generation: {fin['fcf_margin_pct']}% FCF margin" + (f" ({fcf_yield:.1f}% FCF yield)" if fcf_yield else ""))
     if upside_mean is not None and upside_mean >= 18:
-        bulls.append(f"Analyst consensus target ${an.get('targets', {}).get('mean') or summary.get('target_1y_summary'):.2f} implies +{upside_mean:.1f}% recovery")
+        tgt_mean = (an.get("targets") or {}).get("mean") or summary.get("target_1y_summary")
+        tgt_txt = f"${tgt_mean:.2f} " if tgt_mean is not None else ""
+        bulls.append(f"Analyst consensus target {tgt_txt}implies +{upside_mean:.1f}% recovery")
     ea = an.get("earnings") or {}
     if ea.get("beats_4q", 0) >= 3:
         bulls.append(f"Consistent execution: beat EPS estimates in {ea['beats_4q']}/4 recent quarters (avg {ea.get('avg_surprise_pct', 0):+.1f}%)")

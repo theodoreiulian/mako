@@ -217,6 +217,22 @@ def test_scoring_clean_compounder_vs_impaired_nvda_and_leveraged_etf():
     assert sc_tqqq["tier"] == "avoid"
 
 
+def test_scoring_short_history_new_listing_has_no_1w_return():
+    # A freshly listed ticker with exactly 5 bars passes compute_technicals but has ret_1w=None
+    # while dd_52w is still set; the narrative must not try to format the missing 1w return.
+    m = _sample_macro()
+    pooled = {"n": 80, "win_5d": 0.55, "med_5d_pct": 1.5, "win_10d": 0.60, "med_10d_pct": 3.0, "win_20d": 0.65, "med_20d_pct": 5.2, "mae_20d_pct": -5.0}
+    b = _make_bundle("NEWCO")
+    c = np.array([10.0, 9.5, 9.0, 8.5, 8.0])
+    ohlc = {"c": c, "o": c, "h": c * 1.01, "l": c * 0.99, "v": np.full(5, 1e6)}
+    b["_ohlc"] = ohlc
+    b["tech"] = scoring.compute_technicals(ohlc)
+    b["_dip_bt"] = {"n": 0}
+    assert b["tech"]["ret_1w"] is None and b["tech"]["dd_52w"] <= -12
+    sc = scoring.score_ticker(b, m, pooled)
+    assert any("off 52-week peak" in p for p in sc["narrative"]["bull_points"])
+
+
 def test_spot_plan_and_sector_capped_portfolio():
     m = _sample_macro(vix_close=35.89, spy_1w=-8.6)
     pooled = {"n": 50, "win_20d": 0.65, "med_20d_pct": 5.0}
