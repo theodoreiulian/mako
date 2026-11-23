@@ -386,3 +386,56 @@ def test_storage_and_server_perp_endpoints(tmp_path, monkeypatch):
     lat_spot = client.get("/api/crash/latest?mode=spot").json()
     assert lat_spot["mode"] == "spot"
     assert lat_spot["scan"]["id"] == sid_spot
+
+
+def test_toxic_hacked_squeeze_contract_is_capped_at_watch():
+    s = Settings(capital_eur=500.0, margin_min_eur=20.0, margin_max_eur=200.0, leverage_min=2.0, leverage_max=10.0)
+    cal = cal_mod.Calibration()
+    rk = edge_mod.Ranker()
+    m_snap = _sample_perp_macro("relief_snapback")
+
+    # Normal reference bundle for pooling/mctx plus toxic hacked low-liquidity short-squeeze trap
+    ref_b = _make_perp_bundle("PF_SOLUSD", "SOL", pattern="dip_near_lows", funding_hourly=-0.0001)
+    b = _make_perp_bundle(
+        "PF_ACEUSD", "ACE", pattern="relief_fade", funding_hourly=0.0042, vol_usd=350_000.0,
+        news=[
+            {"title": "Fusionist Bridge Exploit Mints Trillions of ACE, Drains $3.7M in Reserves", "summary": "", "ts": 1_900_000_000.0},
+            {"title": "Bithumb halts ACE trading amid security breach", "summary": "", "ts": 1_900_000_000.0},
+        ],
+    )
+    # Inject extreme volatility (>12% 4h ATR), wide spread (0.99%), thin Kraken OI ($72k vs $9.5M global),
+    # oversold 4h stretch, and strongly negative global cross-venue funding (-0.87%/8h).
+    b["tk"]["spread_frac"] = 0.0099
+    b["crash_metrics"]["atr_4h_pct"] = 19.9
+    b["crash_metrics"]["ann_vol_30d"] = 185.0
+    b["crash_metrics"]["rsi_4h"] = 23.0
+    b["crash_metrics"]["vs_ema20_4h_atr"] = -3.2
+    raw_tk = {
+        "markPrice": b["tk"]["price"],
+        "indexPrice": b["tk"]["price"] * 0.99,
+        "relativeFundingRate": 0.0042,
+        "relativeFundingRatePrediction": 0.0040,
+        "openInterest": 72_000.0 / b["tk"]["price"],
+    }
+    derivs_payload = {
+        "venues": ["binance", "bybit", "hyperliquid"],
+        "binance": {"funding_hourly": -0.00108, "oi_usd": 5_000_000.0, "oi_change_24h_pct": 140.0, "ls_ratio_accounts": 0.69, "long_accounts_pct": 40.8},
+        "bybit": {"funding_hourly": -0.00110, "oi_usd": 3_000_000.0},
+        "hyperliquid": {"funding_hourly": -0.00105, "oi_usd": 1_400_000.0},
+    }
+    b["pos"] = positioning.analyze(raw_tk, derivs_payload, 24.9)
+
+    bundles = [ref_b, b]
+    pooled_cbt = perp_scoring.pool_crash_perp_backtests([x["_crash_bt"] for x in bundles])
+    pooled_setups = setups.pool([x["_bt"] for x in bundles])
+    mctx = model.market_ctx(bundles, 11)
+
+    b["catalysts"] = perp_scoring.detect_perp_catalysts(b["inst"], b["news"])
+    assert b["catalysts"]["has_tail_event"] is True
+    assert b["catalysts"]["directional_bias"] >= -0.45
+
+    scored = perp_scoring.score_and_plan_perp(b, m_snap, mctx, pooled_cbt, pooled_setups, cal, rk, s, 1.08)
+    assert scored["tier"] in ("watch", "no_edge")
+    assert scored["recommended_side"] == "none"
+    assert scored["score"] <= 60.0
+    assert any("exploit" in fl.lower() or "volatility" in fl.lower() or "spread" in fl.lower() for fl in scored["flags"])

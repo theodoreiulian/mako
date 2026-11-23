@@ -1,11 +1,31 @@
-// Remora UI: the Sunday trades page plus the Crash dips view. Vanilla ES module, no build step.
-import { initCrash, onCrashSettingsUpdated, onCrashViewShown } from "/static/crash.js";
+// Remora UI: Portfolio Manager (default), Sunday trades, and Crash dips. Vanilla ES module, no build step.
+import { icon } from "/static/icons.js";
+import {
+  initCrash,
+  onCrashSettingsUpdated,
+  onCrashViewShown,
+  openCrashResearch,
+  setCrashHandlers,
+  setPortfolioData,
+  triggerCrashScanFromExternal,
+} from "/static/crash.js";
+import {
+  applyLivePortfolioData,
+  getPortfolioState,
+  initPortfolio,
+  jumpToPortfolioPosition,
+  onCrashScanCompleted,
+  onPortfolioSettingsUpdated,
+  onPortfolioViewShown,
+  renderKrakenKeysControls,
+} from "/static/portfolio.js";
+import { openTradeModal, quickExecute } from "/static/trade_modal.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-const state = { settings: null, weekend: null, wkTimer: null };
+const state = { settings: null, weekend: null, wkTimer: null, activeView: "portfolio" };
 
 // ---------- formatting ----------
 function fmtPx(x) {
@@ -26,8 +46,44 @@ async function api(path, opts = {}) {
   return r.json();
 }
 
+// ---------- view switching ----------
+const VIEW_TITLES = {
+  portfolio: "Remora · Portfolio manager",
+  weekend: "Remora · Sunday trades",
+  crash: "Remora · Crash dips",
+};
+
+function switchView(v) {
+  state.activeView = v;
+  $$(".view").forEach((b) => {
+    const on = b.dataset.view === v;
+    b.classList.toggle("on", on);
+    b.setAttribute("aria-selected", String(on));
+  });
+  $("#portfolioView").hidden = v !== "portfolio";
+  $("#weekendView").hidden = v !== "weekend";
+  $("#crashView").hidden = v !== "crash";
+  document.title = VIEW_TITLES[v] || "Remora";
+  if (v === "portfolio") onPortfolioViewShown();
+  else if (v === "weekend") renderWeekend();
+  else if (v === "crash") onCrashViewShown();
+}
+
+function updateHeaderPortfolioPill(pf) {
+  const pill = $("#headerPfPill");
+  if (!pill) return;
+  if (!pf || !pf.connected) {
+    pill.hidden = true;
+    return;
+  }
+  const c = pf.combined || {};
+  const pnl = c.total_unrealized_pnl_eur;
+  const hStatus = c.overall_health_status || "healthy";
+  pill.hidden = false;
+  pill.innerHTML = `<span class="pf-dot ${esc(hStatus)}"></span><span>Kraken <b>${fmtEur(c.total_value_eur, 0)}</b></span><span class="${cls(pnl)}">${fmtSignedEur(pnl)}</span><span class="muted">${c.overall_health_score ?? "–"}/100</span>`;
+}
+
 // ---------- settings ----------
-// Only what the Sunday sizing uses (weekend.build_plan -> risk.plan and the book's margin budget).
 const SETTINGS_FORM = [
   ["Money", [
     ["capital_eur", "Capital (€)", "number"], ["margin_min_eur", "Min margin per trade (€)", "number"], ["margin_max_eur", "Max margin per trade (€)", "number"],
@@ -41,20 +97,59 @@ const SETTINGS_FORM = [
     ["spot_fee_pct", "Kraken Spot fee", "number", "0.0026 = 0.26% taker / 0.0016 maker"],
     ["crash_scan_scope", "Default crash scope", ["core", "all"], "core = ~85 major liquid stocks/ETFs; all = all 178 Spot xStocks"],
   ]],
+  ["Portfolio Manager", [
+    ["portfolio_view_mode", "Default venue view", ["all", "spot", "derivatives"]],
+    ["portfolio_hide_dust", "Hide spot dust (<1 €)", "checkbox"],
+  ]],
+  ["Trading Execution", [
+    ["trading_dry_run", "Dry-Run / Paper mode", "checkbox", "Simulate order placements locally without sending live Kraken orders"],
+  ]],
   ["Kraken", [
     ["region", "Platform", ["eu", "intl"], "eu = Kraken EU (MiFID) contracts and 10x retail cap"],
     ["taker_fee", "Taker fee", "number"],
   ]],
 ];
 
+function ensureDrawerKrakenSlot() {
+  let slot = $("#drawerKrakenSlot");
+  if (!slot) {
+    slot = document.createElement("div");
+    slot.id = "drawerKrakenSlot";
+    slot.className = "drawer-kraken";
+    $("#drawer").appendChild(slot);
+  }
+  return slot;
+}
+
 function renderSettings() {
   const s = state.settings || {};
   $("#settingsForm").innerHTML = SETTINGS_FORM.map(([legend, fields]) => `<fieldset><legend>${legend}</legend>${fields.map(([key, label, type, hint]) => {
-    const input = Array.isArray(type)
-      ? `<select name="${key}">${type.map((o) => `<option ${s[key] === o ? "selected" : ""}>${o}</option>`).join("")}</select>`
-      : `<input type="${type}" name="${key}" value="${esc(s[key])}" step="any"/>`;
+    let input;
+    if (Array.isArray(type)) {
+      input = `<select name="${key}">${type.map((o) => `<option ${s[key] === o ? "selected" : ""}>${o}</option>`).join("")}</select>`;
+    } else if (type === "checkbox") {
+      input = `<input type="checkbox" name="${key}" ${s[key] ? "checked" : ""}/>`;
+    } else {
+      input = `<input type="${type}" name="${key}" value="${esc(s[key])}" step="any"/>`;
+    }
     return `<label><span>${label}${hint ? `<small>${esc(hint)}</small>` : ""}</span>${input}</label>`;
   }).join("")}</fieldset>`).join("") + `<button class="save" type="submit">Save settings</button>`;
+
+  const slot = ensureDrawerKrakenSlot();
+  slot.innerHTML = `<div class="drawer-k-head"><h3>Kraken Pro Read-Only API</h3><button type="button" class="mini-btn" id="drawerSyncCapBtn">Sync Capital from Kraken</button></div><div id="drawerKrakenKeys"></div>`;
+  renderKrakenKeysControls($("#drawerKrakenKeys"), {
+    compact: true,
+    onChanged: () => renderSettings(),
+  });
+  $("#drawerSyncCapBtn")?.addEventListener("click", async () => {
+    const res = await api("/api/portfolio/sync-capital", { method: "POST" }).catch(() => null);
+    if (res?.settings) {
+      state.settings = res.settings;
+      onCrashSettingsUpdated(state.settings);
+      onPortfolioSettingsUpdated(state.settings);
+      renderSettings();
+    }
+  });
 }
 
 function openDrawer(on) {
@@ -106,9 +201,32 @@ async function renderWeekend(force = false) {
     ["Close everything", S.exit, `One hour after Wall Street opens (${fmtTime(S.market_open)}). Close at market, whatever the P&L.`, now >= S.exit, true],
   ];
   const book = L.rows.filter((r) => r.in_book);
-  const others = L.rows.filter((r) => !r.in_book);
   const preview = !L.actionable;
   const sameSide = book.length >= 3 && book.filter((r) => r.signal === book[0].signal).length / book.length >= 0.75;
+
+  // Kraken Pro Derivatives integration for Sunday Trades
+  const pf = getPortfolioState();
+  const derivConn = Boolean(pf?.derivatives?.connected);
+  const derivAcct = pf?.derivatives?.account || {};
+  const derivLookup = pf?.lookup?.deriv_by_symbol || {};
+  const matchedOpen = L.rows.map((r) => derivLookup[r.symbol]).filter(Boolean);
+  let wkPfHtml = "";
+  if (derivConn) {
+    const freeMgn = derivAcct.available_margin_eur ?? 0;
+    const reqMgn = L.book?.margin_eur || 0;
+    const enough = freeMgn >= reqMgn;
+    const livePnl = matchedOpen.reduce((acc, p) => acc + (p.unrealized_pnl_eur || 0), 0);
+    wkPfHtml = `<div class="wk-pf-bar">
+      <div>
+        <b>Kraken Derivatives Readiness:</b>
+        Available Margin <b class="${enough ? "up" : "down"}">${fmtEur(freeMgn, 2)}</b>
+        ${reqMgn > 0 ? `vs <b>${fmtEur(reqMgn, 2)}</b> required (${enough ? `<span class="up">Ready</span>` : `<span class="down">Insufficient free margin</span>`})` : ""}
+        ${matchedOpen.length ? ` · <b>${matchedOpen.length}</b> open stock/index perp(s) on Kraken (Live P&amp;L <b class="${cls(livePnl)}">${fmtSignedEur(livePnl)}</b>)` : ""}
+      </div>
+      <button type="button" class="mini-btn" id="wkOpenPfBtn">Open Portfolio Manager →</button>
+    </div>`;
+  }
+
   el.innerHTML = `
     <section class="wk-hero ${st}">
       <div class="wk-lead">
@@ -121,6 +239,8 @@ async function renderWeekend(force = false) {
         <div class="s tz">${esc(TZ)}</div>
       </div>
     </section>
+
+    ${wkPfHtml}
 
     <section class="wk-steps">
       ${steps.map(([name, ts, note, done, key]) => `<div class="wk-step ${done ? "done" : ""} ${key ? "key" : ""}">
@@ -135,13 +255,17 @@ async function renderWeekend(force = false) {
             · checked ${fmtWhen(L.scanned_at)}</div>
           ${book.length ? `<div class="wk-howto">Open at market · set the stop-loss · close all ${fmtWhen(S.exit)}</div>` : ""}
         </div>
-        <button class="scan" id="wkCheck">Check weekend moves</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          ${book.length ? `<button type="button" class="ghost" id="wkOpenBookBtn">${icon("bolt")}Open Book (${book.length}) + Stops</button>` : ""}
+          ${matchedOpen.length ? `<button type="button" class="ghost" id="wkCloseBookBtn">Close Open Book (${matchedOpen.length})</button>` : ""}
+          <button class="scan" id="wkCheck">Check weekend moves</button>
+        </div>
       </div>
       <div class="wk-note warn-t" id="wkError" aria-live="polite"></div>
       ${preview && book.length ? `<div class="wk-note">Preview only. Re-check after ${fmtWhen(S.window_open)}.</div>` : ""}
       ${sameSide ? `<div class="wk-note warn-t">${book.filter((r) => r.signal === book[0].signal).length} of ${book.length} are ${book[0].signal}s on stocks that moved together: expect them to win or lose together.</div>` : ""}
       <div class="wk-tickets">
-        ${book.map((r) => wkTicket(r, S, preview)).join("")}
+        ${book.map((r) => wkTicket(r, S, preview, derivLookup)).join("")}
       </div>
     </section>
 
@@ -149,10 +273,14 @@ async function renderWeekend(force = false) {
       <h2>All stock and index perps</h2>
       <table class="kv">
         <tr><th>Contract</th><th class="num">Friday close</th><th class="num">Now</th><th class="num">Move</th><th>Status</th></tr>
-        ${L.rows.map((r) => `<tr class="${r.in_book ? "" : "dim"}"><td><b>${esc(r.display)}</b> <span class="muted">${esc(r.name || "")}</span></td>
+        ${L.rows.map((r) => {
+          const held = derivLookup[r.symbol];
+          const heldBadge = held ? ` <span class="held-tag ${held.side}">HELD ${held.side.toUpperCase()} (${fmtSignedEur(held.unrealized_pnl_eur)})</span>` : "";
+          return `<tr class="${r.in_book ? "" : "dim"}"><td><b>${esc(r.display)}</b> <span class="muted">${esc(r.name || "")}</span>${heldBadge}</td>
           <td class="num">${r.fri_close ? fmtPx(r.fri_close) : "–"}</td><td class="num">${fmtPx(r.price)}</td>
           <td class="num ${r.move == null ? "" : r.move > 0 ? "up" : "down"}">${r.move == null ? "–" : fmtPct(r.move * 100, 2, true)}</td>
-          <td>${r.in_book ? `<span class="side ${r.signal}">${r.signal.toUpperCase()}</span>` : `<span class="muted">${esc(r.reason || "")}</span>`}</td></tr>`).join("")}
+          <td>${r.in_book ? `<span class="side ${r.signal}">${r.signal.toUpperCase()}</span>` : `<span class="muted">${esc(r.reason || "")}</span>`}</td></tr>`;
+        }).join("")}
       </table>
     </section>
 
@@ -167,6 +295,79 @@ async function renderWeekend(force = false) {
         </ul>
       </div>
     </section>`;
+
+  $("#wkOpenPfBtn")?.addEventListener("click", () => switchView("portfolio"));
+  $$("[data-wk-pfjump]", el).forEach((btn) =>
+    btn.addEventListener("click", () => {
+      switchView("portfolio");
+      jumpToPortfolioPosition(btn.dataset.wkPfjump, "derivatives");
+    })
+  );
+  const openWkModal = (sym, mode = "open_perp") => {
+    const row = L.rows.find((x) => x.symbol === sym);
+    if (!row || !row.plan) return;
+    openTradeModal({
+      venue: "derivatives",
+      symbol: row.symbol,
+      mode,
+      side: mode === "close_reduce" ? (derivLookup[sym]?.side || row.signal) : row.signal,
+      defaults: mode === "close_reduce" ? {} : {
+        entry: row.price,
+        stop_loss: row.plan.stop,
+        take_profit: null,
+        margin_eur: row.plan.margin_eur,
+        leverage: row.plan.leverage,
+      },
+      onExecuted: applyTradePortfolioUpdate,
+    });
+  };
+  $$("[data-wk-qopen]", el).forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      const row = L.rows.find((x) => x.symbol === btn.dataset.wkQopen);
+      if (!row || !row.plan) return;
+      await quickExecute(
+        "/api/trade/deriv/open",
+        {
+          symbol: row.symbol,
+          side: row.signal,
+          size: row.plan.qty,
+          order_type: "mkt",
+          leverage: row.plan.leverage,
+          stop_loss: row.plan.stop,
+          trigger_signal: "mark",
+        },
+        { label: `Sunday Trade ${row.display} ${row.signal.toUpperCase()} + SL`, onSuccess: (res) => applyTradePortfolioUpdate(res.portfolio) }
+      ).catch(() => {});
+    })
+  );
+  $$("[data-wk-modal]", el).forEach((btn) => btn.addEventListener("click", () => openWkModal(btn.dataset.wkModal, "open_perp")));
+  $$("[data-wk-close]", el).forEach((btn) => btn.addEventListener("click", () => openWkModal(btn.dataset.wkClose, "close_reduce")));
+  $("#wkOpenBookBtn")?.addEventListener("click", async () => {
+    for (const row of book) {
+      await quickExecute(
+        "/api/trade/deriv/open",
+        {
+          symbol: row.symbol,
+          side: row.signal,
+          size: row.plan.qty,
+          order_type: "mkt",
+          leverage: row.plan.leverage,
+          stop_loss: row.plan.stop,
+          trigger_signal: "mark",
+        },
+        { label: `Sunday Book ${row.display} ${row.signal.toUpperCase()}`, onSuccess: (res) => applyTradePortfolioUpdate(res.portfolio) }
+      ).catch(() => {});
+    }
+  });
+  $("#wkCloseBookBtn")?.addEventListener("click", async () => {
+    for (const pos of matchedOpen) {
+      await quickExecute(
+        "/api/trade/deriv/close",
+        { symbol: pos.symbol, side: pos.side, size: pos.size, portion_pct: 100, order_type: "mkt" },
+        { label: `Close ${pos.display}`, onSuccess: (res) => applyTradePortfolioUpdate(res.portfolio) }
+      ).catch(() => {});
+    }
+  });
   $("#wkCheck").addEventListener("click", async (e) => {
     e.target.classList.add("running");
     e.target.textContent = "Checking…";
@@ -185,15 +386,25 @@ async function renderWeekend(force = false) {
   }, 15000);
 }
 
-function wkTicket(r, S, preview) {
+function wkTicket(r, S, preview, derivLookup = {}) {
   const p = r.plan;
   const sg = r.signal === "short" ? -1 : 1;
   const back = p.notional_eur * Math.abs(r.move) - p.notional_eur * p.cost_pct / 100;
+  const held = derivLookup[r.symbol];
+  let krakenStrip = "";
+  if (held) {
+    const same = held.side === r.signal;
+    krakenStrip = `<div class="wk-k-match ${same ? "same" : "conflict"}">
+      <span>${same ? `${icon("check")} Already open on Kraken: <b>${held.side.toUpperCase()}</b> ${held.leverage}x · P&amp;L ${fmtSignedEur(held.unrealized_pnl_eur)}` : `${icon("warn")} Conflict: you hold <b>${held.side.toUpperCase()}</b> on Kraken (signal is ${r.signal.toUpperCase()})`}</span>
+      <button type="button" class="mini-btn" data-wk-pfjump="${esc(r.symbol)}">Portfolio →</button>
+    </div>`;
+  }
   return `<div class="wk-ticket ${r.signal}">
     <div class="wk-t-head">
       <div><b>${esc(r.display)}</b> <span class="muted">${esc(r.name || "")}</span></div>
       <span class="side ${r.signal}">${r.signal.toUpperCase()}</span>
     </div>
+    ${krakenStrip}
     <div class="wk-mkt">
       <div><div class="k">Since Friday</div><div class="v ${r.move > 0 ? "up" : "down"}">${fmtPct(r.move * 100, 2, true)}</div></div>
       <div><div class="k">Fri close</div><div class="v">${fmtPx(r.fri_close)}</div></div>
@@ -212,6 +423,11 @@ function wkTicket(r, S, preview) {
         <div><div class="k">Expected</div><div class="v ${cls(p.ev_eur)}">${fmtSignedEur(p.ev_eur)}</div></div>
         <div><div class="k" title="Profit if price returns to Friday's close">If it reverts</div><div class="v up">${fmtSignedEur(back)}</div></div>
       </div>
+      <div class="tm-quick-bar">
+        <button type="button" class="mini-btn act-primary" data-wk-qopen="${esc(r.symbol)}">${icon("bolt")}Quick Open ${r.signal.toUpperCase()} + Stop</button>
+        <button type="button" class="mini-btn" data-wk-modal="${esc(r.symbol)}">Customize &amp; Chart →</button>
+        ${held ? `<button type="button" class="mini-btn act-danger" data-wk-close="${esc(r.symbol)}">Close Position…</button>` : ""}
+      </div>
     </div>
   </div>`;
 }
@@ -221,27 +437,89 @@ function bind() {
   $("#settingsBtn").addEventListener("click", () => openDrawer(true));
   $("#closeDrawer").addEventListener("click", () => openDrawer(false));
   $("#scrim").addEventListener("click", () => openDrawer(false));
+  $("#headerPfPill")?.addEventListener("click", () => switchView("portfolio"));
   document.addEventListener("keydown", (e) => { if (e.key === "Escape") openDrawer(false); });
   $("#settingsForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     const patch = {};
-    for (const [, fields] of SETTINGS_FORM) for (const [key] of fields) patch[key] = fd.get(key);
+    for (const [, fields] of SETTINGS_FORM) {
+      for (const [key, , type] of fields) {
+        patch[key] = type === "checkbox" ? fd.has(key) : fd.get(key);
+      }
+    }
     state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify(patch) });
     openDrawer(false);
     onCrashSettingsUpdated(state.settings);
-    await renderWeekend(true);  // re-size the positions with the new settings
+    onPortfolioSettingsUpdated(state.settings);
+    if (state.activeView === "weekend") await renderWeekend(true);
   });
-  $$(".view").forEach((b) => b.addEventListener("click", () => {
-    $$(".view").forEach((x) => x.classList.toggle("on", x === b));
-    const v = b.dataset.view;
-    $("#weekendView").hidden = v !== "weekend";
-    $("#crashView").hidden = v !== "crash";
-    if (v === "crash") onCrashViewShown();
-  }));
+  $$(".view").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
 }
 
 bind();
 state.settings = await api("/api/settings");
-await renderWeekend();
+
+function applyTradePortfolioUpdate(pf) {
+  if (!pf) return;
+  applyLivePortfolioData(pf);
+  updateHeaderPortfolioPill(pf);
+  setPortfolioData(pf);
+  if (state.activeView === "weekend") renderWeekend();
+}
+
+const handleOpenModalFromView = (spec) => {
+  openTradeModal({
+    ...spec,
+    onExecuted: (pf) => {
+      applyTradePortfolioUpdate(pf);
+      if (spec.onExecuted) spec.onExecuted(pf);
+    },
+  });
+};
+
+const handleQuickExecFromView = (endpoint, body, opts = {}) =>
+  quickExecute(endpoint, body, {
+    ...opts,
+    onSuccess: async (res) => {
+      if (res?.portfolio) applyTradePortfolioUpdate(res.portfolio);
+      if (opts.onSuccess) await opts.onSuccess(res);
+    },
+  }).catch(() => {});
+
+setCrashHandlers({
+  onScanDone: async () => {
+    await onCrashScanCompleted();
+  },
+  onOpenPortfolioPosition: (symbol, venue) => {
+    switchView("portfolio");
+    jumpToPortfolioPosition(symbol, venue);
+  },
+  onOpenTradeModal: handleOpenModalFromView,
+  onQuickExecute: handleQuickExecFromView,
+});
+
+initPortfolio({
+  onPortfolioUpdated: (pf) => {
+    updateHeaderPortfolioPill(pf);
+    setPortfolioData(pf);
+    if (state.activeView === "weekend") renderWeekend();
+  },
+  onInspectInCrash: async (symbol, mode) => {
+    switchView("crash");
+    await openCrashResearch(symbol, mode);
+  },
+  onRunCrashScan: async (mode) => {
+    switchView("crash");
+    await triggerCrashScanFromExternal(mode);
+  },
+  onSettingsSynced: (newSettings) => {
+    state.settings = newSettings;
+    onCrashSettingsUpdated(newSettings);
+    onPortfolioSettingsUpdated(newSettings);
+  },
+  onOpenTradeModal: handleOpenModalFromView,
+  onQuickExecute: handleQuickExecFromView,
+});
+
 initCrash();

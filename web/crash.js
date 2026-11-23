@@ -1,10 +1,12 @@
 // Remora Crash Dips & Spot xStocks / Perpetuals Research Workbench (vanilla ES module, zero build step).
+import { icon } from "/static/icons.js";
 import {
   drawPerpChart,
   mountPerpBoard,
   renderAllPerps,
   renderPerpMacroSection,
   renderPerpWorkbench,
+  setPerpPortfolioLookup,
   updatePerpCatalogDatalist,
 } from "/static/crash_perps.js";
 
@@ -20,7 +22,7 @@ const CRASH_STAGE_LABELS = {
   fundamentals: "4Y financials & news",
   score: "6-pillar score",
   ai: "AI synthesis",
-  portfolio: "Spot basket",
+  portfolio: "3-tranche plans",
 };
 
 const PERP_STAGE_LABELS = {
@@ -73,6 +75,13 @@ const cstate = {
   compare: [],
   scope: "core",
   capitalEur: 1000,
+  portfolio: null,
+  handlers: {
+    onScanDone: null,
+    onOpenPortfolioPosition: null,
+    onOpenTradeModal: null,
+    onQuickExecute: null,
+  },
   perps: {
     macro: null,
     scan: null,
@@ -161,6 +170,7 @@ function connectCrashSSE() {
       setCrashRunning(false);
       loadCrashLatest(evMode);
       loadCrashStatus();
+      cstate.handlers.onScanDone?.(evMode);
       setTimeout(() => {
         if (!cstate.running) $("#crashRail").hidden = true;
       }, 4500);
@@ -356,6 +366,9 @@ function perpCtx() {
     renderModeSwitchHtml,
     bindCommonModeSwitch,
     runPerpResearch,
+    onOpenPortfolioPosition: (sym, venue) => cstate.handlers.onOpenPortfolioPosition?.(sym, venue),
+    onOpenTradeModal: (spec) => cstate.handlers.onOpenTradeModal?.(spec),
+    onQuickExecute: (ep, body, opts) => cstate.handlers.onQuickExecute?.(ep, body, opts),
     onRefreshMacro: (refresh) => loadCrashMacro(refresh, "perps"),
     onCancelScan: async () => {
       await api("/api/crash/scan/cancel", { method: "POST" }).catch(() => {});
@@ -384,6 +397,12 @@ function perpCtx() {
   };
 }
 
+function spotHeldFor(underlying) {
+  if (!underlying) return null;
+  const map = cstate.portfolio?.lookup?.spot_by_underlying || {};
+  return map[String(underlying).toUpperCase()] || null;
+}
+
 // ---------- skeleton & rendering ----------
 function mountSpotBoard() {
   const board = $("#crashBoard");
@@ -397,6 +416,7 @@ function mountSpotBoard() {
           <button data-v="speculative">Speculative</button>
           <button data-v="defensive">Defensive</button>
           <button data-v="avoid">Avoid</button>
+          <button data-v="holdings">My Holdings</button>
           <button data-v="all">All</button>
         </div>
         <div class="chips" data-cfilter="trad">
@@ -462,7 +482,8 @@ function renderAllCrash() {
   renderMacroSection();
   renderWorkbench();
   renderCompareTray();
-  renderSpotPortfolio();
+  const pf = $("#crashPortfolio");
+  if (pf) pf.innerHTML = "";
   renderCrashTable();
   renderCrashFoot();
 }
@@ -591,6 +612,7 @@ function renderMacroSection() {
 }
 
 function renderScanControls() {
+  const spotCap = cstate.portfolio?.spot?.connected ? cstate.portfolio.spot.summary?.total_value_eur : null;
   return `<div class="crash-ctrl">
     <div class="chips" id="crashScopeChips" title="Core scans ~85 major liquid stocks & ETFs; All scans all 178 Kraken Spot xStocks">
       <button data-scope="core" class="${cstate.scope === "core" ? "on" : ""}">Core (~85)</button>
@@ -600,7 +622,8 @@ function renderScanControls() {
       <span>Spot €</span>
       <input type="number" id="crashCapInput" value="${esc(cstate.capitalEur)}" min="100" step="100" />
     </label>
-    <button class="ghost" id="crashRefreshMacro" title="Refresh live macro & sector telemetry">↻ Macro</button>
+    ${spotCap && spotCap >= 25 ? `<button type="button" class="mini-btn" id="crashUseKrakenCap" data-kcap="${spotCap}" title="Fill Spot budget from live Kraken Spot balance">Kraken ${fmtEur(spotCap, 0)}</button>` : ""}
+    <button class="ghost" id="crashRefreshMacro" title="Refresh live macro & sector telemetry">${icon("refresh")}Macro</button>
     <button class="scan ${cstate.running ? "running" : ""}" id="crashScanBtn"><span class="scan-label">${cstate.running ? "Scanning dips… (cancel)" : "Scan crash dips"}</span></button>
   </div>`;
 }
@@ -619,6 +642,13 @@ function bindMacroControls() {
       if (v >= 50) cstate.capitalEur = v;
     });
   }
+  $("#crashUseKrakenCap")?.addEventListener("click", (e) => {
+    const v = Math.round(parseFloat(e.currentTarget.dataset.kcap));
+    if (v >= 25) {
+      cstate.capitalEur = v;
+      if (capIn) capIn.value = String(v);
+    }
+  });
   const ref = $("#crashRefreshMacro");
   if (ref) {
     ref.addEventListener("click", async () => {
@@ -764,7 +794,24 @@ function renderDossierHtml(r) {
       ? `<span class="basis-badge ${basis >= 1.5 ? "warn-b" : basis <= -0.3 ? "up-b" : ""}" title="Kraken live xStock mark vs underlying US Friday close">Kraken Basis ${fmtPct(basis, 2, true)}</span>`
       : "";
 
+  const held = spotHeldFor(r.underlying);
+  const heldBanner = held
+    ? `<div class="my-pos-banner">
+        <div>
+          <b>Your Kraken Spot Position</b> · ${held.qty} ${esc(held.xstock || held.asset)} · Value <b>${fmtEur(held.value_eur, 2)}</b> (${held.weight_pct}% of Spot)
+          · Avg Entry ${held.avg_entry_usd ? fmtPx(held.avg_entry_usd) : "–"}
+          · P&amp;L <b class="${cls(held.unrealized_pnl_eur)}">${held.unrealized_pnl_eur != null ? `${fmtSignedEur(held.unrealized_pnl_eur)} (${fmtPct(held.unrealized_pnl_pct, 1, true)})` : "–"}</b>
+          · Health <b>${held.health_score ?? "–"}/100</b> <span class="action-pill ${esc(held.action || "hold")}">${esc(held.action_label || "HOLD")}</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="mini-btn act-primary" data-spot-manage="${esc(r.underlying)}">SL/TP &amp; Chart →</button>
+          <button type="button" class="mini-btn" id="wbOpenPfBtn">Manage in Portfolio →</button>
+        </div>
+      </div>`
+    : "";
+
   return `<div class="wb-dossier">
+    ${heldBanner}
     <div class="wb-dhead">
       <div>
         <div class="wb-id">
@@ -786,10 +833,10 @@ function renderDossierHtml(r) {
           <div class="k">Dip Score</div>
           <div class="v">${r.score}<span>/100</span></div>
         </div>
-        <button class="ghost" id="wbCmpBtn">${inCmp ? "✓ Comparing" : "+ Compare"}</button>
-        <button class="ghost" id="wbRefreshBtn">↻ Refresh</button>
-        ${hasGemini ? `<button class="ghost" id="wbAiBtn">✦ AI Web Deep-Dive</button>` : ""}
-        <button class="ghost" id="wbCloseBtn" title="Close dossier">✕</button>
+        <button class="ghost" id="wbCmpBtn">${inCmp ? `${icon("check")}Comparing` : "+ Compare"}</button>
+        <button class="ghost" id="wbRefreshBtn">${icon("refresh")}Refresh</button>
+        ${hasGemini ? `<button class="ghost" id="wbAiBtn">${icon("spark")}AI Web Deep-Dive</button>` : ""}
+        <button class="ghost" id="wbCloseBtn" title="Close dossier">${icon("close")}</button>
       </div>
     </div>
 
@@ -816,8 +863,8 @@ function renderDossierHtml(r) {
         <div class="wb-card">
           <h4>${esc(nar.headline || "Quantitative & Fundamental Assessment")}</h4>
           <p class="wb-thesis">${esc(nar.thesis || "")}</p>
-          ${(cat.red_flags || []).length ? `<div class="flags">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">⚠ ${esc(rf.label)} (−${rf.penalty})</span>`).join("")}</div>` : ""}
-          ${(cat.bull_cues || []).length ? `<div class="flags bull-flags">${cat.bull_cues.map((bc) => `<span title="${esc(bc.detail)}">✓ ${esc(bc.label)}</span>`).join("")}</div>` : ""}
+          ${(cat.red_flags || []).length ? `<div class="flags">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">${icon("warn")} ${esc(rf.label)} (−${rf.penalty})</span>`).join("")}</div>` : ""}
+          ${(cat.bull_cues || []).length ? `<div class="flags bull-flags">${cat.bull_cues.map((bc) => `<span title="${esc(bc.detail)}">${icon("check")} ${esc(bc.label)}</span>`).join("")}</div>` : ""}
           <div class="cases">
             <div class="bull"><h4>Why buy this dip</h4><ul>${(nar.bull_points || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li class='muted'>No major bullish catalysts flagged</li>"}</ul></div>
             <div class="bear"><h4>Key risks &amp; overhangs</h4><ul>${(nar.bear_points || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
@@ -857,8 +904,75 @@ function renderDossierHtml(r) {
   </div>`;
 }
 
+function findSpotRow(sym) {
+  const u = String(sym || "").toUpperCase();
+  if (cstate.research && String(cstate.research.underlying || "").toUpperCase() === u) return cstate.research;
+  return (cstate.rows || []).find((x) => String(x.underlying || "").toUpperCase() === u);
+}
+
+function quickSpotOrder(sym, useTranches = false) {
+  const r = findSpotRow(sym);
+  const p = r?.spot_plan;
+  if (!r || !p) return;
+  const eurusd = cstate.portfolio?.combined?.eurusd || 1.08;
+  const pair = r.xstock ? `${r.xstock}/USD` : `${r.underlying}/USD`;
+  const assetClass = r.inst?.asset_class || (r.xstock ? "tokenized_asset" : null);
+  if (useTranches && (p.tranches || []).length >= 2) {
+    cstate.handlers.onQuickExecute?.(
+      "/api/trade/spot/order",
+      { pair, asset_class: assetClass, side: "buy", order_type: "limit", tranches: p.tranches, eurusd },
+      { label: `Stage 3-Tranche DCA ${r.underlying}` }
+    );
+  } else {
+    const t1 = p.tranches?.[0];
+    const px = t1?.price || p.entry_now || r.tech?.price || 0;
+    const eur = t1?.eur || p.alloc_eur || 100;
+    const vol = px > 0 ? Number(((eur * eurusd) / px).toFixed(6)) : null;
+    if (!vol) return;
+    cstate.handlers.onQuickExecute?.(
+      "/api/trade/spot/order",
+      { pair, asset_class: assetClass, side: "buy", order_type: "market", volume: vol, price: px, eurusd },
+      { label: `Quick Buy T1 ${r.underlying} (${fmtEur(eur, 0)})` }
+    );
+  }
+}
+
+function openSpotTradeModal(sym, mode = "open_spot") {
+  const r = findSpotRow(sym);
+  const held = spotHeldFor(sym);
+  const targetSym = held?.asset || r?.xstock || sym;
+  const p = r?.spot_plan;
+  cstate.handlers.onOpenTradeModal?.({
+    venue: "spot",
+    symbol: targetSym,
+    mode,
+    defaults: mode === "open_spot" && p ? {
+      spot_eur: p.alloc_eur,
+      stop_loss: p.invalidation,
+      take_profit: p.target,
+      tranches: p.tranches,
+    } : {},
+  });
+}
+
 function hydrateWorkbenchDossier(r) {
   drawDailyChart(`wbChart_${r.underlying}`, r, cstate.researchRange);
+  $("#wbOpenPfBtn")?.addEventListener("click", () => {
+    const held = spotHeldFor(r.underlying);
+    cstate.handlers.onOpenPortfolioPosition?.(held?.asset || r.xstock || r.underlying, "spot");
+  });
+  $$("[data-spot-manage]", $("#crashWorkbench"))?.forEach((b) =>
+    b.addEventListener("click", () => openSpotTradeModal(b.dataset.spotManage, "protect"))
+  );
+  $$("[data-spot-qbuy]", $("#crashWorkbench"))?.forEach((b) =>
+    b.addEventListener("click", () => quickSpotOrder(b.dataset.spotQbuy, false))
+  );
+  $$("[data-spot-qtranches]", $("#crashWorkbench"))?.forEach((b) =>
+    b.addEventListener("click", () => quickSpotOrder(b.dataset.spotQtranches, true))
+  );
+  $$("[data-spot-modal]", $("#crashWorkbench"))?.forEach((b) =>
+    b.addEventListener("click", () => openSpotTradeModal(b.dataset.spotModal, "open_spot"))
+  );
   $("#wbCloseBtn")?.addEventListener("click", () => {
     cstate.research = null;
     renderWorkbench();
@@ -948,6 +1062,12 @@ function renderRangeBarHtml(r) {
 function renderSpotTicketHtml(r, p) {
   if (!p) return `<div class="wb-card"><p class="muted">Insufficient price history for a 3-tranche spot plan.</p></div>`;
   const bt = r.dip_backtest || {};
+  const trad = r.inst?.tradability;
+  const tradeable = trad && trad !== "not_on_kraken";
+  const convertOnly = trad === "convert_only";
+  const held = spotHeldFor(r.underlying);
+  const t1 = p.tranches?.[0];
+
   return `<div class="ticket">
     <div class="wb-card">
       <div class="tk-head">
@@ -975,6 +1095,13 @@ function renderSpotTicketHtml(r, p) {
     </div>
     <div class="probs">
       Empirical past dips (n=${bt.n ?? 0}): 5d win <b>${bt.win_5d != null ? (bt.win_5d * 100).toFixed(0) + "%" : "–"}</b> (${fmtPct(bt.med_5d_pct, 1, true)}) · 10d win <b>${bt.win_10d != null ? (bt.win_10d * 100).toFixed(0) + "%" : "–"}</b> (${fmtPct(bt.med_10d_pct, 1, true)}) · 20d win <b>${bt.win_20d != null ? (bt.win_20d * 100).toFixed(0) + "%" : "–"}</b> (${fmtPct(bt.med_20d_pct, 1, true)}) · Median MAE <span class="down">${fmtPct(bt.mae_20d_pct, 1)}</span> · Est. roundtrip spot cost ${p.roundtrip_cost_pct}% (fees + spread).
+    </div>
+    <div class="tm-quick-bar">
+      ${tradeable && !convertOnly && t1 ? `<button type="button" class="mini-btn act-primary" data-spot-qbuy="${esc(r.underlying)}">${icon("bolt")}Quick Buy T1 (${fmtEur(t1.eur, 0)})</button>` : ""}
+      ${tradeable && !convertOnly && (p.tranches || []).length >= 2 ? `<button type="button" class="mini-btn" data-spot-qtranches="${esc(r.underlying)}">${icon("bolt")}Stage 3-Tranche DCA</button>` : ""}
+      ${tradeable && !convertOnly ? `<button type="button" class="mini-btn" data-spot-modal="${esc(r.underlying)}">Open Trade &amp; Chart →</button>` : ""}
+      ${held ? `<button type="button" class="mini-btn" data-spot-manage="${esc(r.underlying)}">SL/TP / Sell Holding →</button>` : ""}
+      ${convertOnly ? `<span class="mini muted">Kraken Convert-only asset (no Spot limit/market order book via API).</span>` : ""}
     </div>
   </div>`;
 }
@@ -1171,54 +1298,6 @@ function renderCompareTray() {
   );
 }
 
-// ---------- Suggested Spot Portfolio ----------
-function renderSpotPortfolio() {
-  const el = $("#crashPortfolio");
-  if (!el) return;
-  const pf = cstate.scan?.summary?.portfolio;
-  if (!pf) {
-    el.innerHTML = "";
-    return;
-  }
-  const cap = pf.capital_eur || 1000;
-  if (!pf.positions?.length) {
-    el.innerHTML = `<div class="pf"><div><h2>Suggested Spot Basket</h2><div class="sub">Spot Capital ${fmtEur(cap, 0)}</div></div><div class="muted">No xStocks cleared the Strong Buy / Accumulate threshold this scan. Holding cash reserve is an active position.</div></div>`;
-    return;
-  }
-  const segs = pf.positions
-    .map((p) => {
-      const w = (p.alloc_eur / cap) * 100;
-      const segCls = p.tier === "strong_buy" ? "long" : "acc-seg";
-      return `<div class="seg ${segCls}" style="width:${w}%" data-cjump="${esc(p.underlying)}" title="${esc(p.underlying)} (${esc(p.xstock)}) · ${fmtEur(p.alloc_eur, 0)} (${p.alloc_pct}%) · T1 now ${fmtEur(p.tranche1_eur, 0)} · Resting ${fmtEur(p.resting_eur, 0)}">${esc(p.underlying)} <small>${p.alloc_eur.toFixed(0)}€</small></div>`;
-    })
-    .join("");
-  el.innerHTML = `<div class="pf">
-    <div><h2>Suggested Spot Dip Basket</h2><div class="sub">Sector-capped (≤40%/sector) across ${fmtEur(cap, 0)} spot capital · 0x leverage</div></div>
-    <div>
-      <div class="alloc">${segs}<div class="free">${fmtEur(pf.cash_reserve_eur, 0)} cash reserve (${pf.target_cash_reserve_pct}%)</div></div>
-      <div class="pf-meta">
-        <span>Deployed <b>${fmtEur(pf.deployed_eur, 0)}</b></span>
-        <span>Tranche 1 Now <b class="up">${fmtEur(pf.tranche1_now_eur, 0)}</b></span>
-        <span>Resting Limits (T2+T3) <b>${fmtEur(pf.resting_limits_eur, 0)}</b></span>
-        <span>Cash Reserve <b>${fmtEur(pf.cash_reserve_eur, 0)}</b></span>
-        <span>Expected Spot Profit <b class="${cls(pf.total_ev_eur)}">${fmtSignedEur(pf.total_ev_eur, 0)}</b></span>
-        ${pf.skipped?.length ? `<span class="muted" title="${esc(pf.skipped.map((s) => `${s.ticker}: ${s.reason}`).join("\n"))}">${pf.skipped.length} capped / skipped</span>` : ""}
-      </div>
-    </div>
-  </div>`;
-  $$(".seg", el).forEach((s) => s.addEventListener("click", () => jumpToCrashRow(s.dataset.cjump)));
-}
-
-function jumpToCrashRow(sym) {
-  cstate.filters = { tier: "all", trad: "any", sector: null, q: "" };
-  $("#crashTableSearch").value = "";
-  $$('[data-cfilter="tier"] button').forEach((b) => b.classList.toggle("on", b.dataset.v === "all"));
-  $$('[data-cfilter="trad"] button').forEach((b) => b.classList.toggle("on", b.dataset.v === "any"));
-  cstate.open.add(sym);
-  renderCrashTable();
-  document.querySelector(`#crashRows tr[data-csym="${sym}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
 // ---------- Ranked Scanner Table ----------
 function sortCrashVal(r, key) {
   switch (key) {
@@ -1250,8 +1329,9 @@ function filteredCrashRows() {
         (r.summary?.sector || "").toLowerCase().includes(qq)
       );
     }
+    if (tier === "holdings" && !spotHeldFor(r.underlying)) return false;
     if (tier === "actionable" && !["strong_buy", "accumulate"].includes(r.tier)) return false;
-    if (!["actionable", "all"].includes(tier) && r.tier !== tier) return false;
+    if (!["actionable", "holdings", "all"].includes(tier) && r.tier !== tier) return false;
     if (trad === "online_24_7" && r.inst?.tradability !== "online_24_7") return false;
     if (trad === "spot_book" && !["online_24_7", "spot_market_hours"].includes(r.inst?.tradability)) return false;
     if (sector && r.summary?.sector_etf !== sector) return false;
@@ -1279,12 +1359,16 @@ function crashRowHtml(r) {
     ? `<span class="flag-dot" title="${esc(r.catalysts.red_flags.map((x) => x.label).join("\n"))}"></span>`
     : "";
   const isOpen = cstate.open.has(r.underlying);
+  const held = spotHeldFor(r.underlying);
+  const heldTag = held
+    ? `<span class="held-tag" title="Held on Kraken Spot · ${held.action_label || "HOLD"}">HELD ${fmtEur(held.value_eur, 0)}</span>`
+    : "";
 
   return `<tr class="row ${dim ? "dim" : ""} ${isOpen ? "open" : ""}" data-csym="${esc(r.underlying)}" tabindex="0" aria-expanded="${isOpen}">
     <td class="rank num">${r.rank ?? ""}</td>
     <td>
       <div class="tk">
-        <b>${esc(r.underlying)} <span class="trad-pill ${trm.cls}">${esc(trm.label)}</span>${flagged}</b>
+        <b>${esc(r.underlying)} <span class="trad-pill ${trm.cls}">${esc(trm.label)}</span>${heldTag}${flagged}</b>
         <span>${esc(r.name)} · ${esc(r.archetype)}</span>
       </div>
     </td>
@@ -1301,6 +1385,7 @@ function crashRowHtml(r) {
     <td class="num ${cls(p.ev_pct)}">${fmtPct(p.ev_pct, 1, true)}</td>
     <td class="num row-acts">
       <button type="button" class="mini-btn" data-act="research" data-sym="${esc(r.underlying)}" title="Open full dossier in Research Workbench">Research</button>
+      ${r.inst?.tradability && r.inst.tradability !== "not_on_kraken" && r.inst.tradability !== "convert_only" ? `<button type="button" class="mini-btn" data-spot-modal="${esc(r.underlying)}" title="Interactive chart & Spot order ticket">Trade</button>` : ""}
       <button type="button" class="mini-btn" data-act="cmp" data-sym="${esc(r.underlying)}" title="Add to side-by-side comparison">+Cmp</button>
     </td>
   </tr>
@@ -1316,7 +1401,7 @@ function crashDetailHtml(r) {
       <h3>${esc(nar.headline || r.name)}</h3>
       <p class="thesis">${esc(nar.thesis || "")}</p>
       ${renderPillarBars(r.pillars)}
-      ${(cat.red_flags || []).length ? `<div class="flags" style="margin-top:10px">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">⚠ ${esc(rf.label)}</span>`).join("")}</div>` : ""}
+      ${(cat.red_flags || []).length ? `<div class="flags" style="margin-top:10px">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">${icon("warn")} ${esc(rf.label)}</span>`).join("")}</div>` : ""}
       <div class="cases" style="margin-top:12px">
         <div class="bull"><h4>Why buy this dip</h4><ul>${(nar.bull_points || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li class='muted'>None</li>"}</ul></div>
         <div class="bear"><h4>Risks</h4><ul>${(nar.bear_points || []).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
@@ -1430,6 +1515,30 @@ function bindBoardEvents() {
     })
   );
   $("#crashRows").addEventListener("click", (e) => {
+    const qBuy = e.target.closest("[data-spot-qbuy]");
+    if (qBuy) {
+      e.stopPropagation();
+      quickSpotOrder(qBuy.dataset.spotQbuy, false);
+      return;
+    }
+    const qTr = e.target.closest("[data-spot-qtranches]");
+    if (qTr) {
+      e.stopPropagation();
+      quickSpotOrder(qTr.dataset.spotQtranches, true);
+      return;
+    }
+    const mSpot = e.target.closest("[data-spot-modal]");
+    if (mSpot) {
+      e.stopPropagation();
+      openSpotTradeModal(mSpot.dataset.spotModal, "open_spot");
+      return;
+    }
+    const mManage = e.target.closest("[data-spot-manage]");
+    if (mManage) {
+      e.stopPropagation();
+      openSpotTradeModal(mManage.dataset.spotManage, "protect");
+      return;
+    }
     const actBtn = e.target.closest("[data-act]");
     if (actBtn) {
       e.stopPropagation();
@@ -1489,7 +1598,8 @@ function drawDailyChart(svgId, rec, range = "6M") {
 
   let lo = Math.min(...data.map((d) => d[3]));
   let hi = Math.max(...data.map((d) => d[2]));
-  for (const v of [p.target, p.invalidation, p.tranches?.[2]?.price]) {
+  const held = spotHeldFor(rec.underlying);
+  for (const v of [p.target, p.invalidation, p.tranches?.[2]?.price, held?.avg_entry_usd]) {
     if (v && v > 0) {
       lo = Math.min(lo, v);
       hi = Math.max(hi, v);
@@ -1549,9 +1659,10 @@ function drawDailyChart(svgId, rec, range = "6M") {
     }
   }
 
-  // Spot plan levels: Target, T1, T2, T3, Invalidation
+  // Spot plan levels: Target, T1, T2, T3, Invalidation + User Avg Entry if held
   const lvls = [
     [p.target, up, "Tgt", "4 3", ink],
+    [held?.avg_entry_usd, "#f59e0b", "MyAvg", "2 3", ink],
     [p.tranches?.[0]?.price, blue, "T1", "3 3", "#fff"],
     [p.tranches?.[1]?.price, "#7dd3fc", "T2", "3 3", ink],
     [p.tranches?.[2]?.price, "#38bdf8", "T3", "3 3", ink],
@@ -1615,6 +1726,48 @@ export function onCrashSettingsUpdated(settings) {
   if (cstate.inited) {
     if (cstate.mode === "perps") renderPerpMacroSection(perpCtx());
     else renderMacroSection();
+  }
+}
+
+export function setPortfolioData(pfData) {
+  cstate.portfolio = pfData;
+  setPerpPortfolioLookup(pfData?.lookup?.deriv_by_symbol || {});
+  if (cstate.inited) {
+    renderActiveCrashView();
+  }
+}
+
+export function setCrashHandlers(handlers = {}) {
+  cstate.handlers = { ...cstate.handlers, ...handlers };
+}
+
+export async function openCrashResearch(symbol, mode = "spot") {
+  if (!cstate.inited) await initCrash();
+  if (mode !== cstate.mode) {
+    await switchCrashMode(mode);
+  }
+  if (mode === "perps") {
+    const inp = $("#pwbInput");
+    if (inp) inp.value = symbol;
+    await runPerpResearch(symbol);
+  } else {
+    const inp = $("#wbInput");
+    if (inp) inp.value = symbol;
+    await runTickerResearch(symbol);
+  }
+  $("#crashWorkbench")?.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+export async function triggerCrashScanFromExternal(mode = "spot") {
+  if (!cstate.inited) await initCrash();
+  if (mode !== cstate.mode) {
+    await switchCrashMode(mode);
+  }
+  if (cstate.running) return;
+  if (mode === "perps") {
+    await perpCtx().onStartPerpScan();
+  } else {
+    $("#crashScanBtn")?.click();
   }
 }
 

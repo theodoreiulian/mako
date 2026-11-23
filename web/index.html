@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Remora · Sunday trades</title>
+  <title>Remora · Portfolio manager</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400&display=swap" rel="stylesheet" />
@@ -16,20 +16,29 @@
       <svg class="mark" viewBox="0 0 64 28" aria-hidden="true"><path d="M2 17C14 5 38 2 62 11c-16 1-25 6-30 14-6-6-15-8-30-8Z"/><ellipse cx="22" cy="12" rx="8" ry="2.2"/></svg>
     </div>
     <nav class="views" role="tablist">
-      <button class="view on" data-view="weekend" role="tab">Sunday trades</button>
-      <button class="view" data-view="crash" role="tab">Crash dips</button>
+      <button class="view on" data-view="portfolio" role="tab" aria-selected="true">Portfolio manager</button>
+      <button class="view" data-view="weekend" role="tab" aria-selected="false">Sunday trades</button>
+      <button class="view" data-view="crash" role="tab" aria-selected="false">Crash dips</button>
     </nav>
     <div class="bar-right">
+      <button class="pf-pill" id="headerPfPill" title="Live Kraken Pro portfolio summary" hidden></button>
       <button class="ghost" id="settingsBtn" aria-controls="drawer">Settings</button>
     </div>
   </header>
+
+  <section class="rail" id="portfolioRail" hidden>
+    <ol class="stages stages-6" id="portfolioStages"></ol>
+    <div class="rail-log" id="portfolioRailLog" aria-live="polite"></div>
+  </section>
 
   <section class="rail" id="crashRail" hidden>
     <ol class="stages stages-7" id="crashStages"></ol>
     <div class="rail-log" id="crashRailLog" aria-live="polite"></div>
   </section>
 
-  <main id="weekendView"></main>
+  <main id="portfolioView"></main>
+
+  <main id="weekendView" hidden></main>
 
   <main id="crashView" hidden></main>
 
@@ -41,6 +50,9 @@
     <form id="settingsForm"></form>
   </aside>
   <div class="scrim" id="scrim" hidden></div>
+
+  <div id="tradeModalHost"></div>
+  <div id="remoraToasts" class="toast-stack" aria-live="polite"></div>
 
   <script src="/static/app.js" type="module"></script>
 </body>

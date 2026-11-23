@@ -28,7 +28,7 @@ CRASH_STAGES = [
     ("fundamentals", "4Y financials, analyst targets & crash news"),
     ("score", "6-pillar dip scoring & bounce backtests"),
     ("ai", "AI synthesis on top dip candidates"),
-    ("portfolio", "3-tranche spot plans & diversified basket"),
+    ("portfolio", "3-tranche spot plans & ranking"),
 ]
 
 TIER_ORDER = {"strong_buy": 0, "accumulate": 1, "speculative": 2, "defensive": 3, "avoid": 4}

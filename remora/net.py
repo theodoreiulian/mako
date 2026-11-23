@@ -80,6 +80,7 @@ class Fetcher:
         *,
         params: dict | None = None,
         json_body: Any = None,
+        content: bytes | str | None = None,
         headers: dict | None = None,
         ttl: float = 0,
         retries: int = 3,
@@ -89,7 +90,7 @@ class Fetcher:
     ) -> Any:
         full = url + ("?" + urlencode(params) if params else "")
         key = f"{method} {full} {json.dumps(json_body, sort_keys=True) if json_body is not None else ''}"
-        if ttl > 0 and key in self._cache:
+        if ttl > 0 and content is None and key in self._cache:
             exp, val = self._cache[key]
             if exp > time.time():
                 self.stats["cache_hits"] += 1
@@ -108,6 +109,7 @@ class Fetcher:
                         url,
                         params=params,
                         json=json_body,
+                        content=content,
                         headers=headers,
                         timeout=timeout if timeout else httpx.USE_CLIENT_DEFAULT,
                     )
@@ -153,6 +155,14 @@ class Fetcher:
 
     async def post_json(self, url: str, body: Any, **kw) -> Any:
         return await self.request("POST", url, json_body=body, **kw)
+
+    async def post_form(self, url: str, form_body: str, **kw) -> Any:
+        raw = form_body.encode("utf-8") if isinstance(form_body, str) else form_body
+        return await self.request("POST", url, content=raw, **kw)
+
+    async def put_form(self, url: str, form_body: str, **kw) -> Any:
+        raw = form_body.encode("utf-8") if isinstance(form_body, str) else form_body
+        return await self.request("PUT", url, content=raw, **kw)
 
 
 async def safe(coro, default=None, label: str = ""):

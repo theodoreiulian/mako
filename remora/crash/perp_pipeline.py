@@ -641,6 +641,8 @@ class PerpCrashScanner:
                         if out:
                             b["ai"] = out
                             adj = float(np.clip(float(out.get("score_adjust") or 0.0), -8.0, 8.0))
+                            if adj > 0 and b.get("tier") not in ("strong_trade", "tactical_trade"):
+                                adj = 0.0
                             b["score"] = round(float(np.clip(b["score"] + adj * 0.5, 0.0, 100.0)), 1)
                             b["narrative"]["headline"] = out.get("headline") or b["narrative"]["headline"]
                             b["narrative"]["thesis"] = out.get("thesis") or b["narrative"]["thesis"]

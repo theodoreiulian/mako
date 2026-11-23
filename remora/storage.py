@@ -43,6 +43,20 @@ CREATE TABLE IF NOT EXISTS research_cache (
   fetched_at REAL,
   payload TEXT
 );
+CREATE TABLE IF NOT EXISTS portfolio_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  created_at REAL,
+  kind TEXT,
+  summary TEXT,
+  payload TEXT
+);
+CREATE TABLE IF NOT EXISTS order_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL, venue TEXT, symbol TEXT, action TEXT,
+  side TEXT, order_type TEXT, size REAL, price REAL,
+  stop_price REAL, status TEXT, order_id TEXT,
+  dry_run INTEGER DEFAULT 0, detail TEXT
+);
 """
 
 
@@ -260,3 +274,97 @@ def get_research_cache(ticker: str, max_age_s: float = 1800) -> dict | None:
     if time.time() - r["fetched_at"] > max_age_s:
         return None
     return json.loads(r["payload"] or "{}")
+
+
+# ---------- portfolio manager snapshots ----------
+
+def save_portfolio_snapshot(kind: str, summary: dict, payload: dict) -> int:
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "INSERT INTO portfolio_snapshots(created_at, kind, summary, payload) VALUES (?,?,?,?)",
+            (time.time(), kind, json.dumps(summary, default=str), json.dumps(payload, default=str)),
+        )
+        return int(cur.lastrowid)
+
+
+def get_latest_portfolio_snapshot(kind: str | None = None) -> dict | None:
+    with _lock, _conn() as c:
+        if kind:
+            r = c.execute(
+                "SELECT * FROM portfolio_snapshots WHERE kind=? ORDER BY id DESC LIMIT 1",
+                (kind,),
+            ).fetchone()
+        else:
+            r = c.execute("SELECT * FROM portfolio_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+    if not r:
+        return None
+    return {
+        "id": r["id"],
+        "created_at": r["created_at"],
+        "kind": r["kind"],
+        "summary": json.loads(r["summary"] or "{}"),
+        "payload": json.loads(r["payload"] or "{}"),
+    }
+
+
+def list_portfolio_snapshots(limit: int = 20) -> list[dict]:
+    with _lock, _conn() as c:
+        rows = c.execute(
+            "SELECT id, created_at, kind, summary FROM portfolio_snapshots ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [
+        {
+            "id": r["id"],
+            "created_at": r["created_at"],
+            "kind": r["kind"],
+            "summary": json.loads(r["summary"] or "{}"),
+        }
+        for r in rows
+    ]
+
+
+# ---------- order execution audit log ----------
+
+def log_order(
+    *,
+    venue: str,
+    symbol: str,
+    action: str,
+    side: str,
+    order_type: str,
+    size: float,
+    price: float | None,
+    stop_price: float | None,
+    status: str,
+    order_id: str | None,
+    dry_run: bool = False,
+    detail: str = "",
+) -> int:
+    with _lock, _conn() as c:
+        cur = c.execute(
+            "INSERT INTO order_log(ts, venue, symbol, action, side, order_type, size, price, stop_price, status, order_id, dry_run, detail)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                time.time(),
+                venue,
+                symbol,
+                action,
+                side,
+                order_type,
+                size,
+                price,
+                stop_price,
+                status,
+                order_id or "",
+                1 if dry_run else 0,
+                detail,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def list_orders(limit: int = 50) -> list[dict]:
+    with _lock, _conn() as c:
+        rows = c.execute("SELECT * FROM order_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    return [dict(r) for r in rows]

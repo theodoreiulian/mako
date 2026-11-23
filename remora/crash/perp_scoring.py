@@ -533,14 +533,22 @@ def detect_perp_catalysts(
 
     long_penalty = sum(rf["penalty"] for rf in red_flags)
     long_bonus = min(18.0, sum(bc["bonus"] for bc in bull_cues))
-    # Severe bearish catalysts strengthen short thesis (except pure ETF/vol decay flags which hurt both)
+    has_tail_event = any(
+        any(tok in (rf.get("label") or "").lower() for tok in ("hack", "exploit", "delist", "halt", "suspend", "bankrupt", "insolven", "fraud"))
+        for rf in red_flags
+    )
+    # Severe bearish catalysts strengthen short thesis (except pure ETF/vol decay and catastrophic tail-risk events)
     short_catalyst_boost = sum(
         rf["penalty"] for rf in red_flags
         if rf["label"] not in ("3x Inverse ETF Perp", "3x Leveraged ETF Decay") and not rf["label"].startswith("Imminent Earnings")
     )
     raw_dir = (long_bonus - long_penalty * 0.7) / 28.0 + 0.35 * news_lex
-    if short_catalyst_boost >= 18.0 and news_lex < 0:
+    if short_catalyst_boost >= 18.0 and news_lex < 0 and not has_tail_event:
         raw_dir -= min(0.35, short_catalyst_boost / 60.0)
+    elif has_tail_event:
+        # Catastrophic exploits / halts / insolvencies carry severe two-sided squeeze & settlement gap risk:
+        # penalize longs cleanly without treating unhedgeable tail risk as a high-conviction safe short
+        raw_dir = float(np.clip(raw_dir, -0.45, 0.25))
     directional_bias = round(float(np.clip(raw_dir, -1.0, 1.0)), 3)
 
     return {
@@ -551,6 +559,7 @@ def detect_perp_catalysts(
         "long_bonus": round(long_bonus, 1),
         "directional_bias": directional_bias,
         "event_risk": event_risk,
+        "has_tail_event": has_tail_event,
         "ceo_reinstated": ceo_returned,
         "is_inverse": is_inverse,
         "is_leveraged_etf": is_lev,
@@ -650,15 +659,19 @@ def _pillar_biases(
     z24 = cm.get("z_24h") or 0.0
     reb7 = cm.get("rebound_from_low_7d_pct") or 0.0
     rsi4 = cm.get("rsi_4h") or 50.0
+    vs_ema4 = cm.get("vs_ema20_4h_atr")
     if not is_inverse:
         # Deeply depressed near lows -> positive (long bounce); sharp extended snapback in downtrend -> negative (short fade)
         if dd <= -15.0 and z5 <= -1.2 and reb7 < 8.0 and rsi4 <= 42.0:
             b_dis += min(0.75, (-dd - 10.0) / 45.0 + (-z5 - 1.0) * 0.25)
-        if dd <= -18.0 and (reb7 >= 12.0 or z24 >= 1.8 or rsi4 >= 62.0):
-            # Overextended bounce inside broader crash drawdown
+        oversold_squeeze_zone = rsi4 <= 32.0 or (vs_ema4 is not None and vs_ema4 <= -1.5)
+        if dd <= -18.0 and (reb7 >= 12.0 or z24 >= 1.8 or rsi4 >= 62.0) and not oversold_squeeze_zone:
+            # Overextended bounce inside broader crash drawdown (skip when still deeply below 4h EMA / oversold RSI)
             fade = min(0.75, (reb7 - 8.0) / 30.0 + max(0.0, z24 - 1.2) * 0.25)
             if sub_reg == "relief_snapback":
                 fade *= 1.25
+            if rsi4 < 40.0:
+                fade *= 0.5
             b_dis -= fade
         if (cm.get("ret_24h") or 0) <= -5.0 and (cm.get("vs_sma50_1d_pct") or 0) < -10.0 and rsi4 > 34:
             b_dis -= 0.25  # active breakdown without capitulation floor yet
@@ -673,16 +686,31 @@ def _pillar_biases(
     # 2. Derivatives Positioning (-1 .. +1)
     pos_s = float(pos.get("score") or 0.0)
     rk_f = rk.get("funding")
-    f8 = pos.get("kraken_funding_8h_pct")
+    k_f8 = pos.get("kraken_funding_8h_pct")
+    cross_f8 = pos.get("cross_funding_8h_pct")
+    oi_k = float(pos.get("oi_usd_kraken") or 0.0)
+    oi_tot = float(pos.get("oi_usd_total") or oi_k or 0.0)
+    # Weight funding signal by global OI when thin Kraken funding diverges sharply from major perp venues
+    funding_dislocated = (
+        cross_f8 is not None
+        and k_f8 is not None
+        and ((k_f8 * cross_f8 < 0 and abs(k_f8 - cross_f8) >= 0.12) or abs(k_f8 - cross_f8) >= 0.25)
+    )
+    if cross_f8 is not None and k_f8 is not None and oi_tot > 0:
+        w_k = float(np.clip(oi_k / oi_tot, 0.10, 1.0)) if not funding_dislocated else min(0.15, float(np.clip(oi_k / oi_tot, 0.05, 1.0)))
+        eff_f8 = w_k * k_f8 + (1.0 - w_k) * cross_f8
+    else:
+        eff_f8 = k_f8 if k_f8 is not None else cross_f8
+
     b_pos = pos_s * 0.65
-    if rk_f is not None:
+    if rk_f is not None and not (funding_dislocated and oi_k < 500_000):
         # High funding rank (crowd paying longs) -> favours SHORT; low rank (shorts paying) -> favours LONG
         b_pos += (0.5 - rk_f) * 0.70
-    if f8 is not None:
-        if f8 <= -0.04:
-            b_pos += min(0.45, (-f8) / 0.12)
-        elif f8 >= 0.05:
-            b_pos -= min(0.45, f8 / 0.12)
+    if eff_f8 is not None:
+        if eff_f8 <= -0.04:
+            b_pos += min(0.45, (-eff_f8) / 0.12)
+        elif eff_f8 >= 0.05:
+            b_pos -= min(0.45, eff_f8 / 0.12)
     b_pos = float(np.clip(b_pos, -1.0, 1.0))
 
     # 3. Multi-timeframe Technicals (-1 .. +1)
@@ -777,6 +805,8 @@ def _pillar_biases(
     vol_usd = float(tk.get("volume_usd") or 0.0)
     spread_pct = (tk.get("spread_frac") or 0.003) * 100.0
     oi_usd = float(pos.get("oi_usd_total") or pos.get("oi_usd_kraken") or 0.0)
+    oi_kraken = float(pos.get("oi_usd_kraken") or 0.0)
+    atr4_pct = float(cm.get("atr_4h_pct") or 0.0)
     exec_score = 55.0
     if vol_usd >= 10_000_000:
         exec_score += 25.0
@@ -790,10 +820,14 @@ def _pillar_biases(
         exec_score += 14.0
     elif spread_pct <= 0.25:
         exec_score += 6.0
-    elif spread_pct > 0.80:
-        exec_score -= 18.0
+    elif spread_pct >= 0.65:
+        exec_score -= 20.0
     if oi_usd >= 5_000_000:
         exec_score += 6.0
+    if 0.0 < oi_kraken < 100_000 and vol_usd < 2_000_000:
+        exec_score -= 14.0
+    if atr4_pct >= 12.0:
+        exec_score -= 18.0
     if not inst.get("region_ok"):
         exec_score -= 20.0
     if tk.get("suspended"):
@@ -1007,18 +1041,43 @@ def score_and_plan_perp(
 
     flags: list[str] = list(best_plan.get("flags") or [])
     spread_pct = (tk.get("spread_frac") or 0.0) * 100.0
-    wide_spread = spread_pct >= 1.0
+    wide_spread = spread_pct >= 0.65
     illiquid = vol_usd < settings.min_volume_usd or best_plan["notional_usd"] > 0.02 * max(vol_usd, 1.0)
+    atr_4h_pct = float(cm.get("atr_4h_pct") or ((tech.get("atr_pct")) if tech.get("ok") else 0.0) or 0.0)
+    ann_vol_30d = float(cm.get("ann_vol_30d") or 0.0)
+    extreme_vol = atr_4h_pct >= 12.0 or ann_vol_30d >= 160.0
+    oi_kraken = float(pos.get("oi_usd_kraken") or 0.0)
+    thin_kraken_oi = 0.0 < oi_kraken < 100_000 and vol_usd < 2_000_000
+    has_tail_event = bool(cat.get("has_tail_event"))
+    cross_f8 = pos.get("cross_funding_8h_pct")
+    pos_score = float(pos.get("score") or 0.0)
+    global_squeeze_conflict = (
+        (best_side == "short" and cross_f8 is not None and cross_f8 <= -0.15 and pos_score >= 0.45)
+        or (best_side == "long" and cross_f8 is not None and cross_f8 >= 0.15 and pos_score <= -0.45)
+    )
+
     if wide_spread:
         flags.append(f"Wide bid-ask spread ({spread_pct:.2f}%) makes leveraged entry prohibitively costly")
     if illiquid:
         flags.append(f"Low 24h liquidity (${vol_usd:,.0f})")
         score = round(min(score, 58.0), 1)
+    if thin_kraken_oi:
+        flags.append(f"Thin Kraken open interest (${oi_kraken:,.0f}) — slippage & local funding distortion risk")
+    if extreme_vol:
+        flags.append(
+            f"Extreme 4h volatility ({atr_4h_pct:.1f}% ATR / {ann_vol_30d:.0f}% ann. vol) exceeds 16% stop cap (<1.35× ATR)"
+        )
+    if has_tail_event:
+        flags.append("Active security exploit, trading halt, or insolvency tail event — binary gap risk")
+    if global_squeeze_conflict:
+        flags.append(
+            f"Opposing global positioning (cross funding {cross_f8:+.3f}%/8h, pos score {pos_score:+.2f}) — high squeeze risk"
+        )
     if not inst.get("region_ok"):
         flags.append("Not tradeable in your configured Kraken region")
     if tk.get("suspended"):
         flags.append("Market suspended on Kraken")
-    if cat.get("event_risk") == "high":
+    if cat.get("event_risk") == "high" and not has_tail_event:
         flags.append("High idiosyncratic / earnings event risk inside swing window")
     if eac in ("stock", "index") and best_plan["max_hold_h"] > 24:
         flags.append("Equities subject to weekend/overnight gap risk on NYSE reopen")
@@ -1027,15 +1086,32 @@ def score_and_plan_perp(
     exp_r = best_plan["expected_r"]
     ev_eur = best_plan["ev_eur"]
 
+    risk_blockers: list[str] = []
+    if not inst.get("region_ok"):
+        risk_blockers.append("region limits")
+    if has_tail_event:
+        risk_blockers.append("security/halt tail risk")
+    if global_squeeze_conflict:
+        risk_blockers.append("extreme global squeeze conflict")
+    if extreme_vol:
+        risk_blockers.append("extreme 4h volatility")
+    if wide_spread:
+        risk_blockers.append(f"wide spread ({spread_pct:.2f}%)")
+    if illiquid or thin_kraken_oi:
+        risk_blockers.append("thin Kraken liquidity")
+
     if tk.get("suspended") or not cm.get("ok"):
         tier, tier_reason = "no_edge", "Suspended or insufficient candle history"
         rec_side = "none"
-    elif not inst.get("region_ok") or illiquid or wide_spread:
+    elif risk_blockers:
+        score = round(min(score, 58.0 if illiquid else 60.0), 1)
+        blocker_txt = ", ".join(risk_blockers[:3])
         if exp_r >= 0.04 and ev_eur > 0 and align_best >= 0.10:
             tier = "watch"
-            tier_reason = "Positive model edge, but capped at Watch due to region, liquidity, or spread limits"
+            tier_reason = f"Capped at Watch due to {blocker_txt}"
         else:
-            tier, tier_reason = "no_edge", "Restricted, wide spread, or too illiquid with insufficient edge"
+            tier = "no_edge"
+            tier_reason = f"Blocked due to {blocker_txt} with insufficient edge"
         rec_side = "none"
     elif exp_r >= 0.12 and ev_eur > 0 and score >= 64.0 and align_best >= 0.18:
         tier = "strong_trade"

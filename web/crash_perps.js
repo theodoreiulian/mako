@@ -1,4 +1,5 @@
 // Remora Crash Dips · Perpetual Contracts Suite (vanilla ES module, zero build step).
+import { icon } from "/static/icons.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -13,6 +14,15 @@ const PERP_TIER_META = {
 };
 
 const QUICK_PERPS = ["BTC", "ETH", "SOL", "NVDAx", "QQQx", "MSTRx", "HYPE", "XAU", "WTIOIL", "SOXL"];
+
+let _perpPortfolioLookup = {};
+export function setPerpPortfolioLookup(map) {
+  _perpPortfolioLookup = map || {};
+}
+function derivHeldFor(ctx, sym) {
+  const key = String(sym || "").toUpperCase();
+  return ctx?.cstate?.portfolio?.lookup?.deriv_by_symbol?.[key] || _perpPortfolioLookup[key] || null;
+}
 
 function fmtPx(x) {
   if (x == null || isNaN(x)) return "–";
@@ -68,6 +78,7 @@ export function renderPerpMacroSection(ctx) {
   const counts = sm?.counts || {};
   const cov = sm?.coverage || {};
 
+  const futEq = cstate.portfolio?.derivatives?.connected ? cstate.portfolio.derivatives.account?.margin_equity_eur : null;
   const ctrlHtml = `<div class="crash-ctrl">
     <div class="chips" id="perpRiskChips" title="Kelly risk profile for perpetual position sizing">
       ${["conservative", "balanced", "growth"]
@@ -78,7 +89,8 @@ export function renderPerpMacroSection(ctx) {
       <span>Perp €</span>
       <input type="number" id="perpCapInput" value="${esc(ps.capitalEur)}" min="25" step="50" />
     </label>
-    <button class="ghost" id="perpRefreshMacro" title="Refresh live macro, VIX, Crypto F&amp;G &amp; funding">↻ Macro</button>
+    ${futEq && futEq >= 10 ? `<button type="button" class="mini-btn" id="perpUseKrakenCap" data-kcap="${futEq}" title="Fill Perp budget from live Kraken Futures equity">Kraken ${fmtEur(futEq, 0)}</button>` : ""}
+    <button class="ghost" id="perpRefreshMacro" title="Refresh live macro, VIX, Crypto F&amp;G &amp; funding">${icon("refresh")}Macro</button>
     <button class="scan ${cstate.running ? "running" : ""}" id="perpScanBtn"><span class="scan-label">${cstate.running ? "Scanning perps… (cancel)" : "Scan all perpetuals"}</span></button>
   </div>`;
 
@@ -205,6 +217,13 @@ function bindPerpMacroControls(ctx) {
       if (v >= 25) ps.capitalEur = v;
     });
   }
+  $("#perpUseKrakenCap")?.addEventListener("click", (e) => {
+    const v = Math.round(parseFloat(e.currentTarget.dataset.kcap));
+    if (v >= 10) {
+      ps.capitalEur = v;
+      if (capIn) capIn.value = String(v);
+    }
+  });
   const ref = $("#perpRefreshMacro");
   if (ref) {
     ref.addEventListener("click", async () => {
@@ -263,10 +282,16 @@ export function renderPerpPortfolio(ctx) {
   const cards = pf.positions
     .map((p) => {
       const tm = PERP_TIER_META[p.tier] || { label: p.tier, cls: "tt" };
+      const held = derivHeldFor(ctx, p.symbol);
+      const heldNote = held
+        ? held.side === p.side
+          ? `<span class="held-tag ${held.side}">ALREADY OPEN ${held.side.toUpperCase()}</span>`
+          : `<span class="conflict-tag">${icon("warn")} CONFLICTS WITH YOUR OPEN ${held.side.toUpperCase()}</span>`
+        : "";
       return `<article class="perp-card ${p.side}" data-pjump="${esc(p.symbol)}">
         <div class="perp-card-head">
           <div>
-            <b>${esc(p.display)}</b> <span class="muted mini">${esc(p.symbol)}</span>
+            <b>${esc(p.display)}</b> <span class="muted mini">${esc(p.symbol)}</span> ${heldNote}
             <div class="muted mini">${esc(p.name)} · ${esc(p.archetype)}</div>
           </div>
           <div style="display:flex;gap:5px;align-items:center">
@@ -285,11 +310,16 @@ export function renderPerpPortfolio(ctx) {
           <div><div class="k">Stop · Liq</div><div class="v down">${fmtPx(p.stop)} <small>Liq ${fmtPx(p.liquidation)}</small></div></div>
           <div><div class="k">Target · Qty</div><div class="v up">${fmtPx(p.target)} <small>${p.qty}</small></div></div>
         </div>
+        <div class="tm-quick-bar">
+          <button type="button" class="mini-btn act-primary" data-pq-open="${esc(p.symbol)}" data-pq-side="${esc(p.side)}">${icon("bolt")}Quick Open ${p.side.toUpperCase()} + SL/TP</button>
+          <button type="button" class="mini-btn" data-pmodal="${esc(p.symbol)}" data-pmode="open_perp" data-pside="${esc(p.side)}">Customize &amp; Chart →</button>
+        </div>
       </article>`;
     })
     .join("");
 
-  const warns = (pf.warnings || []).map((w) => `<div class="wk-note warn-t" style="margin-top:8px">⚠ ${esc(w)}</div>`).join("");
+  const warns = (pf.warnings || []).map((w) => `<div class="wk-note warn-t" style="margin-top:8px">${icon("warn")} ${esc(w)}</div>`).join("");
+  const liveFree = cstate.portfolio?.derivatives?.connected ? cstate.portfolio.derivatives.account?.available_margin_eur : null;
 
   el.innerHTML = `<div class="pf perp-pf">
     <div class="pf-top">
@@ -301,6 +331,7 @@ export function renderPerpPortfolio(ctx) {
         <div class="alloc">${segs}<div class="free">${fmtEur(pf.free_margin_eur)} free margin</div></div>
         <div class="pf-meta">
           <span>Margin Used <b>${fmtEur(pf.margin_used_eur)} / ${fmtEur(pf.margin_budget_eur, 0)}</b></span>
+          ${liveFree != null ? `<span>Kraken Free Margin <b class="${liveFree < pf.margin_used_eur ? "warn-t" : "up"}">${fmtEur(liveFree)}</b></span>` : ""}
           <span>Net Exposure <b class="${cls(pf.net_exposure_eur)}">${fmtSignedEur(pf.net_exposure_eur, 0)}</b></span>
           <span>Combined Est. Gains <b class="up">${fmtSignedEur(pf.total_est_gain_eur)}</b></span>
           <span>Combined Est. Loss <b class="down">−${fmtEur(pf.total_est_loss_eur)}</b></span>
@@ -314,7 +345,22 @@ export function renderPerpPortfolio(ctx) {
   </div>`;
 
   $$("[data-pjump]", el).forEach((node) =>
-    node.addEventListener("click", () => jumpToPerpRow(ctx, node.dataset.pjump))
+    node.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      jumpToPerpRow(ctx, node.dataset.pjump);
+    })
+  );
+  $$("[data-pq-open]", el).forEach((btn) =>
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      quickOpenPerpBySymbol(ctx, btn.dataset.pqOpen, btn.dataset.pqSide);
+    })
+  );
+  $$("[data-pmodal]", el).forEach((btn) =>
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openPerpModalBySymbol(ctx, btn.dataset.pmodal, btn.dataset.pmode || "open_perp", btn.dataset.pside);
+    })
   );
 }
 
@@ -433,7 +479,7 @@ function renderLongVsShortTable(r) {
     if (!p) return "";
     const isBest = r.best_side === sd;
     return `<tr class="${isBest ? "ls-best" : "dim"}">
-      <td>${sideBadgeHtml(sd)} ${isBest ? `<small class="muted">★ best</small>` : ""}</td>
+      <td>${sideBadgeHtml(sd)} ${isBest ? `<small class="muted">${icon("star")} best</small>` : ""}</td>
       <td>${esc(p.strategy_label || p.strategy)}</td>
       <td class="num">${(p.p_win * 100).toFixed(0)}% / ${(p.p_green * 100).toFixed(0)}%</td>
       <td class="num">${fmtEur(p.margin_eur)} @ ${p.leverage}x</td>
@@ -450,6 +496,56 @@ function renderLongVsShortTable(r) {
       ${row("short", ps)}
     </table>
   </div>`;
+}
+
+function findPerpRowBySym(ctx, sym) {
+  const symU = String(sym || "").toUpperCase();
+  const ps = ctx.cstate.perps;
+  if (ps.research && String(ps.research.symbol || "").toUpperCase() === symU) return ps.research;
+  return (ps.rows || []).find((x) => String(x.symbol || "").toUpperCase() === symU);
+}
+
+function quickOpenPerpBySymbol(ctx, sym, sideOverride = null) {
+  const r = findPerpRowBySym(ctx, sym);
+  const bookCard = !r ? (ctx.cstate.perps.scan?.summary?.portfolio?.positions || []).find((x) => String(x.symbol || "").toUpperCase() === String(sym || "").toUpperCase()) : null;
+  const side = (sideOverride || ctx.cstate.perps.sideView[sym] || (r?.recommended_side && r.recommended_side !== "none" ? r.recommended_side : r?.best_side) || bookCard?.side || "long").toLowerCase();
+  const plan = (r?.plans || {})[side] || r?.recommended_plan || bookCard;
+  if (!plan || !plan.qty) return;
+  ctx.onQuickExecute?.(
+    "/api/trade/deriv/open",
+    {
+      symbol: r?.symbol || bookCard?.symbol || sym,
+      side,
+      size: plan.qty,
+      order_type: "mkt",
+      leverage: plan.leverage,
+      stop_loss: plan.stop,
+      take_profit: plan.target,
+      trigger_signal: "mark",
+    },
+    { label: `Open ${r?.display || bookCard?.display || sym} ${side.toUpperCase()} (${plan.leverage}x) + SL/TP` }
+  );
+}
+
+function openPerpModalBySymbol(ctx, sym, mode = "open_perp", sideOverride = null) {
+  const r = findPerpRowBySym(ctx, sym);
+  const bookCard = !r ? (ctx.cstate.perps.scan?.summary?.portfolio?.positions || []).find((x) => String(x.symbol || "").toUpperCase() === String(sym || "").toUpperCase()) : null;
+  const held = derivHeldFor(ctx, sym);
+  const side = (sideOverride || ctx.cstate.perps.sideView[sym] || (mode === "protect" && held ? held.side : null) || (r?.recommended_side && r.recommended_side !== "none" ? r.recommended_side : r?.best_side) || bookCard?.side || "long").toLowerCase();
+  const plan = (r?.plans || {})[side] || r?.recommended_plan || bookCard;
+  ctx.onOpenTradeModal?.({
+    venue: "derivatives",
+    symbol: r?.symbol || bookCard?.symbol || sym,
+    mode,
+    side,
+    defaults: mode === "protect" ? {} : {
+      entry: plan?.entry,
+      stop_loss: plan?.stop,
+      take_profit: plan?.target,
+      margin_eur: plan?.margin_eur,
+      leverage: plan?.leverage,
+    },
+  });
 }
 
 export function renderPerpTicketHtml(r, sideOverride = null) {
@@ -492,6 +588,10 @@ export function renderPerpTicketHtml(r, sideOverride = null) {
       <div class="probbar"><i class="w" style="width:${pWinPct}%"></i><i class="t" style="width:${pToPct}%"></i><i class="l" style="width:${pLossPct}%"></i></div>
       <div class="probsrc">Costs ${p.cost_pct}% round-trip (fees + spread + funding ${fmtPct(p.funding_cost_pct, 3, true)}) · Calibrated P(win) ${((p.p_cal_win || 0) * 100).toFixed(0)}%, own/shrunk crash BT ${((p.p_emp_win || 0) * 100).toFixed(0)}%.</div>
     </div>
+    ${r.inst?.region_ok !== false ? `<div class="tm-quick-bar">
+      <button type="button" class="mini-btn act-primary" data-pq-open="${esc(r.symbol)}" data-pq-side="${esc(side)}">${icon("bolt")}Quick Open ${side.toUpperCase()} (${p.leverage}x) + SL/TP</button>
+      <button type="button" class="mini-btn" data-pmodal="${esc(r.symbol)}" data-pmode="open_perp" data-pside="${esc(side)}">Customize Size / SL / TP &amp; Chart →</button>
+    </div>` : ""}
   </div>`;
 }
 
@@ -509,8 +609,27 @@ function renderPerpDossierHtml(ctx, r) {
   const inCmp = ps.compare.some((x) => x.symbol === r.symbol);
   const activeSide = ps.sideView[r.symbol] || (r.recommended_side && r.recommended_side !== "none" ? r.recommended_side : r.best_side);
   const p = (r.plans || {})[activeSide] || r.recommended_plan || {};
+  const held = derivHeldFor(ctx, r.symbol);
+  const conflictBanner = held && r.recommended_side && r.recommended_side !== "none" && r.recommended_side !== held.side
+    ? ` <span class="conflict-tag">${icon("warn")} OPPOSES YOUR ${held.side.toUpperCase()}</span>`
+    : "";
+  const heldBanner = held
+    ? `<div class="my-pos-banner">
+        <div>
+          <b>Your Open Kraken Perpetual</b> · <span class="side ${held.side}">${held.side.toUpperCase()}</span> ${held.leverage}x · Size ${held.size} (${fmtEur(held.notional_eur, 0)})
+          · Entry ${fmtPx(held.entry_price)} · P&amp;L <b class="${cls(held.unrealized_pnl_eur)}">${fmtSignedEur(held.unrealized_pnl_eur)} (${fmtPct(held.roe_pct, 1, true)})</b>
+          · ${held.has_stop_loss ? `SL ${fmtPx(held.stop_loss_price)}` : `<span class="down">No Stop</span>`} · Liq ${held.dist_to_liq_pct ?? "–"}%
+          · Health <b>${held.health_score ?? "–"}/100</b> <span class="action-pill ${esc(held.action || "hold")}">${esc(held.action_label || "HOLD")}</span>${conflictBanner}
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="mini-btn act-primary" data-pmodal="${esc(r.symbol)}" data-pmode="protect" data-pside="${esc(held.side)}">SL/TP &amp; Chart →</button>
+          <button type="button" class="mini-btn" id="pwbOpenPfBtn">Manage in Portfolio →</button>
+        </div>
+      </div>`
+    : "";
 
   return `<div class="wb-dossier">
+    ${heldBanner}
     <div class="wb-dhead">
       <div>
         <div class="wb-id">
@@ -532,10 +651,10 @@ function renderPerpDossierHtml(ctx, r) {
           <div class="k">Conviction</div>
           <div class="v">${r.score}<span>/100</span></div>
         </div>
-        <button class="ghost" id="pwbCmpBtn">${inCmp ? "✓ Comparing" : "+ Compare"}</button>
-        <button class="ghost" id="pwbRefreshBtn">↻ Refresh</button>
-        ${hasGemini ? `<button class="ghost" id="pwbAiBtn">✦ AI Web Deep-Dive</button>` : ""}
-        <button class="ghost" id="pwbCloseBtn" title="Close dossier">✕</button>
+        <button class="ghost" id="pwbCmpBtn">${inCmp ? `${icon("check")}Comparing` : "+ Compare"}</button>
+        <button class="ghost" id="pwbRefreshBtn">${icon("refresh")}Refresh</button>
+        ${hasGemini ? `<button class="ghost" id="pwbAiBtn">${icon("spark")}AI Web Deep-Dive</button>` : ""}
+        <button class="ghost" id="pwbCloseBtn" title="Close dossier">${icon("close")}</button>
       </div>
     </div>
 
@@ -561,8 +680,8 @@ function renderPerpDossierHtml(ctx, r) {
           <h4>${esc(nar.headline || "Quantitative Derivatives Thesis")}</h4>
           <p class="wb-thesis">${esc(nar.thesis || "")}</p>
           ${nar.entry_strategy ? `<div class="why"><b>Execution Plan:</b> ${esc(nar.entry_strategy)}</div>` : ""}
-          ${(cat.red_flags || []).length ? `<div class="flags">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">⚠ ${esc(rf.label)}</span>`).join("")}</div>` : ""}
-          ${(cat.bull_cues || []).length ? `<div class="flags bull-flags">${cat.bull_cues.map((bc) => `<span title="${esc(bc.detail)}">✓ ${esc(bc.label)}</span>`).join("")}</div>` : ""}
+          ${(cat.red_flags || []).length ? `<div class="flags">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">${icon("warn")} ${esc(rf.label)}</span>`).join("")}</div>` : ""}
+          ${(cat.bull_cues || []).length ? `<div class="flags bull-flags">${cat.bull_cues.map((bc) => `<span title="${esc(bc.detail)}">${icon("check")} ${esc(bc.label)}</span>`).join("")}</div>` : ""}
           <div class="cases">
             <div class="bull"><h4>Bullish / Long drivers</h4><ul>${(nar.bull_points || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li class='muted'>None flagged</li>"}</ul></div>
             <div class="bear"><h4>Bearish / Short &amp; risk drivers</h4><ul>${(nar.bear_points || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li class='muted'>None flagged</li>"}</ul></div>
@@ -605,6 +724,12 @@ function hydratePerpDossier(ctx, r) {
   const { cstate, runPerpResearch } = ctx;
   const ps = cstate.perps;
   drawPerpChart(`pwbChart_${r.symbol}`, r, ps.researchChartTf, ps.sideView[r.symbol]);
+  $("#pwbOpenPfBtn")?.addEventListener("click", () => {
+    ctx.onOpenPortfolioPosition?.(r.symbol, "derivatives");
+  });
+  $$(".my-pos-banner [data-pmodal]").forEach((b) =>
+    b.addEventListener("click", () => openPerpModalBySymbol(ctx, b.dataset.pmodal, b.dataset.pmode || "protect", b.dataset.pside))
+  );
   $("#pwbCloseBtn")?.addEventListener("click", () => {
     ps.research = null;
     renderPerpWorkbench(ctx);
@@ -630,6 +755,18 @@ function hydratePerpDossier(ctx, r) {
     })
   );
   $("#pwbTicketSlot")?.addEventListener("click", (e) => {
+    const qBtn = e.target.closest("[data-pq-open]");
+    if (qBtn) {
+      e.stopPropagation();
+      quickOpenPerpBySymbol(ctx, qBtn.dataset.pqOpen, qBtn.dataset.pqSide);
+      return;
+    }
+    const mBtn = e.target.closest("[data-pmodal]");
+    if (mBtn) {
+      e.stopPropagation();
+      openPerpModalBySymbol(ctx, mBtn.dataset.pmodal, mBtn.dataset.pmode || "open_perp", mBtn.dataset.pside);
+      return;
+    }
     const btn = e.target.closest("[data-toggle-side]");
     if (!btn) return;
     ps.sideView[r.symbol] = btn.dataset.nextSide;
@@ -833,6 +970,7 @@ export function mountPerpBoard(ctx) {
         <button data-v="short" class="${ps.filters.tier === "short" ? "on" : ""}">Shorts</button>
         <button data-v="watch" class="${ps.filters.tier === "watch" ? "on" : ""}">Watch</button>
         <button data-v="no_edge" class="${ps.filters.tier === "no_edge" ? "on" : ""}">No Edge</button>
+        <button data-v="holdings" class="${ps.filters.tier === "holdings" ? "on" : ""}">My Positions</button>
         <button data-v="all" class="${ps.filters.tier === "all" ? "on" : ""}">All</button>
       </div>
       <div class="chips" data-pfilter="cls">
@@ -901,7 +1039,8 @@ function filteredPerpRows(ctx) {
       const hay = `${r.symbol} ${r.display} ${r.name} ${r.archetype} ${r.group} ${r.inst?.category || ""}`.toLowerCase();
       if (!hay.includes(qq)) return false;
     }
-    if (tier === "recommended" && !["strong_trade", "tactical_trade"].includes(r.tier)) return false;
+    if (tier === "holdings" && !derivHeldFor(ctx, r.symbol)) return false;
+    else if (tier === "recommended" && !["strong_trade", "tactical_trade"].includes(r.tier)) return false;
     else if (tier === "long" && !(r.recommended_side === "long" || (r.tier === "watch" && r.best_side === "long"))) return false;
     else if (tier === "short" && !(r.recommended_side === "short" || (r.tier === "watch" && r.best_side === "short"))) return false;
     else if (["watch", "no_edge"].includes(tier) && r.tier !== tier) return false;
@@ -939,12 +1078,17 @@ function perpRowHtml(ctx, r) {
     r.recommended_side !== "none"
       ? `${sideBadgeHtml(r.recommended_side)} <span class="tier-pill ${tm.cls}">${esc(tm.label)}</span>`
       : `<span class="tier-pill ${tm.cls}">${esc(tm.label)}</span>${r.best_side && r.best_side !== "none" ? ` <small class="muted">(${r.best_side})</small>` : ""}`;
+  const held = derivHeldFor(ctx, r.symbol);
+  const heldTag = held
+    ? `<span class="held-tag ${held.side}">OPEN ${held.side.toUpperCase()} ${fmtSignedEur(held.unrealized_pnl_eur)}</span>` +
+      (r.recommended_side !== "none" && r.recommended_side !== held.side ? `<span class="conflict-tag">${icon("warn")} OPPOSES</span>` : "")
+    : "";
 
   return `<tr class="row ${dim ? "dim" : ""} ${isOpen ? "open" : ""}" data-psym="${esc(r.symbol)}" tabindex="0" aria-expanded="${isOpen}">
     <td class="rank num">${r.rank ?? ""}</td>
     <td>
       <div class="tk">
-        <b>${esc(r.display)} <span class="muted mini">${esc(r.symbol)}</span>${!r.inst?.region_ok ? `<span class="restricted">region</span>` : ""}${flagged}</b>
+        <b>${esc(r.display)} <span class="muted mini">${esc(r.symbol)}</span>${!r.inst?.region_ok ? `<span class="restricted">region</span>` : ""}${heldTag}${flagged}</b>
         <span>${esc(r.name)} · ${esc(r.archetype)}</span>
       </div>
     </td>
@@ -960,6 +1104,7 @@ function perpRowHtml(ctx, r) {
     <td class="num ${cls(p.ev_eur)}"><b>${p.ev_eur != null ? fmtSignedEur(p.ev_eur) : "–"}</b><span class="exp-pct">${p.expected_roi_pct != null ? fmtPct(p.expected_roi_pct, 1, true) : ""}</span></td>
     <td class="num row-acts">
       <button type="button" class="mini-btn" data-pact="research" data-sym="${esc(r.symbol)}">Analyze</button>
+      <button type="button" class="mini-btn" data-pmodal="${esc(r.symbol)}" data-pmode="open_perp">Trade</button>
       <button type="button" class="mini-btn" data-pact="cmp" data-sym="${esc(r.symbol)}">+Cmp</button>
     </td>
   </tr>
@@ -975,7 +1120,7 @@ function perpDetailHtml(ctx, r) {
       <h3>${esc(nar.headline || r.name)}</h3>
       <p class="thesis">${esc(nar.thesis || "")}</p>
       ${renderPerpPillarBars(r.pillars)}
-      ${(cat.red_flags || []).length ? `<div class="flags" style="margin-top:10px">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">⚠ ${esc(rf.label)}</span>`).join("")}</div>` : ""}
+      ${(cat.red_flags || []).length ? `<div class="flags" style="margin-top:10px">${cat.red_flags.map((rf) => `<span title="${esc(rf.detail)}">${icon("warn")} ${esc(rf.label)}</span>`).join("")}</div>` : ""}
       ${renderLongVsShortTable(r)}
       <div class="cases" style="margin-top:12px">
         <div class="bull"><h4>Bullish / Long drivers</h4><ul>${(nar.bull_points || []).map((x) => `<li>${esc(x)}</li>`).join("") || "<li class='muted'>None</li>"}</ul></div>
@@ -1092,6 +1237,18 @@ function bindPerpBoardEvents(ctx) {
     })
   );
   $("#crashRows").addEventListener("click", (e) => {
+    const qBtn = e.target.closest("[data-pq-open]");
+    if (qBtn) {
+      e.stopPropagation();
+      quickOpenPerpBySymbol(ctx, qBtn.dataset.pqOpen, qBtn.dataset.pqSide);
+      return;
+    }
+    const mBtn = e.target.closest("[data-pmodal]");
+    if (mBtn) {
+      e.stopPropagation();
+      openPerpModalBySymbol(ctx, mBtn.dataset.pmodal, mBtn.dataset.pmode || "open_perp", mBtn.dataset.pside);
+      return;
+    }
     const sideBtn = e.target.closest("[data-toggle-side]");
     if (sideBtn) {
       e.stopPropagation();
@@ -1155,9 +1312,10 @@ export function drawPerpChart(svgId, rec, tf = "4h", sideOverride = null) {
   const p = (rec.plans || {})[side] || rec.recommended_plan || {};
   const padR = 96, padT = 10, padB = 22, plotW = W - padR;
 
+  const held = _perpPortfolioLookup[String(rec.symbol || "").toUpperCase()];
   let lo = Math.min(...data.map((d) => d[3]));
   let hi = Math.max(...data.map((d) => d[2]));
-  for (const v of [p.target, p.stop, p.liquidation, p.entry]) {
+  for (const v of [p.target, p.stop, p.liquidation, p.entry, held?.entry_price]) {
     if (v && v > 0) {
       lo = Math.min(lo, v);
       hi = Math.max(hi, v);
@@ -1209,6 +1367,7 @@ export function drawPerpChart(svgId, rec, tf = "4h", sideOverride = null) {
 
   const lvls = [
     [p.target, up, "Tgt", "4 3", ink],
+    [held?.entry_price, "#f59e0b", "MyEnt", "2 3", ink],
     [p.entry, mute, "Ent", "2 3", ink],
     [p.stop, down, "Stp", "4 3", ink],
     [p.liquidation, "#f59e0b", "Liq", "2 2", ink],
