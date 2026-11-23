@@ -6,3 +6,6 @@ data/
 .context/
 .pytest_cache/
 *.egg-info/
+.venv
+.venv.nosync/
+.DS_Store
