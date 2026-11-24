@@ -62,6 +62,17 @@ uv run python -m remora.backtest run --label v2 --calibrated
 uv run python -m remora.backtest events               # per-source news event study
 ```
 
+## Paper account
+
+`remora/paper/` is a 200 EUR mock Kraken Futures account. It trades the Perpetuals scan's book
+the same way Quick Open does (real order-book fills, mark-triggered SL/TP, real funding) and
+stores everything needed to study the losses. It runs on a schedule from launchd and has no UI.
+See `docs/paper-account.md`.
+
+```
+uv run python -m remora.paper report
+```
+
 ## Development
 
 ```

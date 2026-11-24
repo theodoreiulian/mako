@@ -170,14 +170,17 @@ def _compact_crash_bt(bt: dict) -> dict:
 class PerpCrashScanner:
     """Full-universe Kraken Perpetuals crash analysis & dual-side position recommendation scanner."""
 
-    def __init__(self, settings: Settings, emit: Callable[[dict], None]):
+    def __init__(self, settings: Settings, emit: Callable[[dict], None], persist: bool = True):
+        """persist=False runs the scan without recording it in the app's scan history
+        (used by the paper account in remora/paper, which keeps its own ledger)."""
         self.s = settings
+        self.persist = persist
         self.mode = "perps"
         self.scope = "all"
         self.emit = emit
         self.f = Fetcher()
         self.k = keys()
-        self.scan_id = storage.create_crash_scan("all", mode="perps")
+        self.scan_id = storage.create_crash_scan("all", mode="perps") if persist else None
         self.cancelled = False
         self.t0 = time.time()
         self.stage_state = {
@@ -215,16 +218,19 @@ class PerpCrashScanner:
     async def run(self) -> dict:
         try:
             res = await self._run()
-            storage.finish_crash_scan(self.scan_id, "done", res["summary"], res["results"])
+            if self.persist:
+                storage.finish_crash_scan(self.scan_id, "done", res["summary"], res["results"])
             self._send("done", summary=res["summary"])
             return res
         except PerpCrashCancelled:
-            storage.finish_crash_scan(self.scan_id, "cancelled", {}, [])
+            if self.persist:
+                storage.finish_crash_scan(self.scan_id, "cancelled", {}, [])
             self._send("error", msg="Perpetuals crash scan cancelled")
             raise
         except Exception as exc:
             log.exception("perp crash scan failed")
-            storage.finish_crash_scan(self.scan_id, "failed", {"error": str(exc)}, [])
+            if self.persist:
+                storage.finish_crash_scan(self.scan_id, "failed", {"error": str(exc)}, [])
             self._send("error", msg=f"Perpetuals crash scan failed: {exc}", trace=traceback.format_exc()[-1500:])
             raise
         finally:
