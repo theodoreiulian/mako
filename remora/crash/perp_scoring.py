@@ -19,7 +19,6 @@ from ..analysis import indicators as ind
 from ..analysis import risk, sentiment, setups, technical
 from ..config import Settings
 from ..sources import kraken as kraken_fut
-from . import scoring as spot_scoring
 
 PERP_PILLAR_WEIGHTS = {
     "dislocation": 0.16,

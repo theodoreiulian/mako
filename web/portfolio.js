@@ -1,4 +1,4 @@
-// Remora Portfolio Manager (Kraken Pro Spot & Derivatives + Health + Crash Dips Actions).
+// Remora Portfolio Manager (Kraken Futures positions + Health + Perpetuals-scan actions).
 import { icon } from "/static/icons.js";
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -7,10 +7,9 @@ const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 const PF_STAGE_LABELS = {
-  sync: "Kraken Pro sync",
+  sync: "Kraken Futures sync",
   macro: "Macro & F&G",
-  analyze_spot: "Spot analysis",
-  analyze_derivs: "Derivs analysis",
+  analyze_derivs: "Perps analysis",
   health: "Health & swaps",
   ai: "AI strategist",
 };
@@ -22,20 +21,15 @@ const pstate = {
   syncing: false,
   analyzing: false,
   stages: {},
-  viewMode: "all", // "all" | "spot" | "derivatives"
   showKeysPanel: false,
   keyMsg: null,
   keyErr: null,
-  spotFilter: { kind: "all", hideDust: true, q: "" },
-  spotSort: { key: "value", asc: false },
-  spotOpen: new Set(),
   derivFilter: { kind: "all", q: "" },
   derivSort: { key: "notional", asc: false },
   derivOpen: new Set(),
   orderLog: [],
   showOrdersLog: false,
   _auditSwaps: [],
-  _auditIdle: [],
   callbacks: {
     onPortfolioUpdated: null,
     onInspectInCrash: null,
@@ -139,7 +133,7 @@ function renderPortfolioRail() {
   const el = $("#portfolioStages");
   if (!el) return;
   const order = pstate.status?.stage_order || Object.keys(PF_STAGE_LABELS);
-  el.className = "stages stages-6";
+  el.className = "stages stages-5";
   el.innerHTML = order
     .map((k) => {
       const s = pstate.stages[k] || { status: "pending", done: 0, total: 0 };
@@ -164,9 +158,6 @@ function setAnalyzing(on) {
 async function loadPortfolioStatus() {
   try {
     pstate.status = await api("/api/portfolio/status");
-    const st = pstate.status.settings || {};
-    if (st.portfolio_view_mode) pstate.viewMode = st.portfolio_view_mode;
-    if (st.portfolio_hide_dust != null) pstate.spotFilter.hideDust = Boolean(st.portfolio_hide_dust);
     setAnalyzing(pstate.status.running);
     if (pstate.status.running && pstate.status.stages) {
       pstate.stages = pstate.status.stages;
@@ -223,7 +214,7 @@ async function startPortfolioAnalysis() {
   pstate.stages = {};
   $("#portfolioRail").hidden = false;
   renderPortfolioRail();
-  portfolioRailLog("Syncing Kraken Pro and scoring positions…");
+  portfolioRailLog("Syncing Kraken Futures and scoring positions…");
   try {
     await api("/api/portfolio/analyze", { method: "POST" });
     setAnalyzing(true);
@@ -251,9 +242,6 @@ async function syncCapitalToSettings() {
 export function renderKrakenKeysControls(containerEl, { compact = false, onChanged = null } = {}) {
   if (!containerEl) return;
   const creds = pstate.data?.credentials || pstate.status?.credentials || {};
-  const spotTag = creds.spot_configured
-    ? `<span class="up">Connected (${esc(creds.spot_key_hint)})</span>`
-    : `<span class="muted">Not linked</span>`;
   const futTag = creds.futures_configured
     ? `<span class="up">Connected (${esc(creds.futures_key_hint)})</span>`
     : `<span class="muted">Not linked</span>`;
@@ -261,19 +249,10 @@ export function renderKrakenKeysControls(containerEl, { compact = false, onChang
   containerEl.innerHTML = `
     <div class="pf-keys-box ${compact ? "compact" : ""}">
       <div class="pf-keys-perms">
-        <span><b>Sync only:</b> Spot <code>Query Funds / Orders / Ledgers</code> · Futures <code>General API = Read Only</code> (no withdrawals ever).</span>
-        <span><b>1-click SL/TP &amp; trades:</b> add Spot <code>Create/Cancel Orders</code> or Futures <code>Full Access</code>, or test in Dry-Run mode via Settings.</span>
+        <span><b>Sync only:</b> Futures <code>General API = Read Only</code> (no withdrawals ever).</span>
+        <span><b>1-click SL/TP &amp; trades:</b> Futures <code>Full Access</code>, or test in Dry-Run mode via Settings.</span>
       </div>
       <form id="pfKeysForm_${compact ? "side" : "main"}" class="pf-connect-grid">
-        <div class="wb-card">
-          <div class="tk-head">
-            <h4>Kraken Spot</h4>
-            <small>${spotTag}</small>
-          </div>
-          <label class="pf-in"><span>API Key</span><input type="text" name="spot_key" placeholder="${creds.spot_configured ? esc(creds.spot_key_hint) + " (keep)" : "Paste Spot API Key"}" autocomplete="off" /></label>
-          <label class="pf-in"><span>Private Secret</span><input type="password" name="spot_secret" placeholder="${creds.spot_configured ? "•••••••• (keep)" : "Paste Base64 Secret"}" autocomplete="off" /></label>
-          ${creds.spot_configured && creds.spot_source === "local" ? `<button type="button" class="mini-btn" data-disconnect="spot">Disconnect</button>` : ""}
-        </div>
         <div class="wb-card">
           <div class="tk-head">
             <h4>Kraken Futures</h4>
@@ -301,7 +280,7 @@ export function renderKrakenKeysControls(containerEl, { compact = false, onChang
     e.preventDefault();
     const fd = new FormData(form);
     const body = {};
-    for (const k of ["spot_key", "spot_secret", "futures_key", "futures_secret"]) {
+    for (const k of ["futures_key", "futures_secret"]) {
       const v = String(fd.get(k) || "").trim();
       if (v) body[k] = v;
     }
@@ -326,9 +305,8 @@ export function renderKrakenKeysControls(containerEl, { compact = false, onChang
 
   $$("[data-disconnect]", containerEl).forEach((btn) =>
     btn.addEventListener("click", async () => {
-      const venue = btn.dataset.disconnect;
-      await api(`/api/portfolio/credentials/${encodeURIComponent(venue)}`, { method: "DELETE" });
-      pstate.keyMsg = `Disconnected ${venue}.`;
+      await api("/api/portfolio/credentials", { method: "DELETE" });
+      pstate.keyMsg = "Disconnected Kraken Futures.";
       pstate.keyErr = null;
       await loadPortfolioStatus();
       await syncPortfolioNow();
@@ -375,19 +353,14 @@ function renderSubScoreBars(subScores, labels) {
     .join("")}</div>`;
 }
 
-function renderReplacementsHtml(reps, currentName, fromPos = null, venue = "spot", openByDefault = false) {
+function renderReplacementsHtml(reps, currentName, fromPos = null, openByDefault = false) {
   if (!reps || !reps.length) return "";
-  const fromSym = fromPos ? (venue === "derivatives" ? fromPos.symbol : fromPos.asset) : "";
+  const fromSym = fromPos ? fromPos.symbol : "";
   const listHtml = `<div class="swap-list">${reps
     .map((r) => {
-      const symLbl = r.underlying || r.display || r.symbol;
-      const targetSym = r.mode === "perps" ? r.symbol : (r.xstock || symLbl);
+      const symLbl = r.display || r.symbol;
       const delta = r.score_delta != null ? ` (${r.score_delta >= 0 ? "+" : ""}${r.score_delta})` : "";
-      const metricTxt =
-        r.mode === "perps"
-          ? `${(r.side || "").toUpperCase()} · ${r.expected_r >= 0 ? "+" : ""}${r.expected_r ?? "–"}R · EV ${fmtSignedEur(r.ev_eur)}`
-          : `Target +${r.upside_pct ?? "–"}% · EV ${fmtPct(r.ev_pct, 1, true)}`;
-      const canSwap = Boolean(fromPos && ((venue === "derivatives" && r.mode === "perps") || (venue === "spot" && r.mode !== "perps")));
+      const metricTxt = `${(r.side || "").toUpperCase()} · ${r.expected_r >= 0 ? "+" : ""}${r.expected_r ?? "–"}R · EV ${fmtSignedEur(r.ev_eur)}`;
       return `<div class="swap-item">
         <div class="swap-top">
           <div>
@@ -396,9 +369,9 @@ function renderReplacementsHtml(reps, currentName, fromPos = null, venue = "spot
           </div>
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
             <span class="mini up"><b>${r.score}</b>${delta}</span>
-            ${canSwap ? `<button type="button" class="mini-btn act-primary" data-rep-qswap="${esc(targetSym)}" data-rep-fvenue="${esc(venue)}" data-rep-fsym="${esc(fromSym)}" data-rep-side="${esc(r.side || "long")}">Swap</button>` : ""}
-            ${canSwap ? `<button type="button" class="mini-btn" data-rep-mswap="${esc(targetSym)}" data-rep-fvenue="${esc(venue)}" data-rep-fsym="${esc(fromSym)}" data-rep-side="${esc(r.side || "long")}">Chart</button>` : ""}
-            <button type="button" class="mini-btn" data-inspect-crash="${esc(r.mode === "perps" ? r.symbol : symLbl)}" data-inspect-mode="${esc(r.mode)}" title="Inspect in Crash Dips">${icon("arrowUpRight")}</button>
+            ${fromPos ? `<button type="button" class="mini-btn act-primary" data-rep-qswap="${esc(r.symbol)}" data-rep-fsym="${esc(fromSym)}" data-rep-side="${esc(r.side || "long")}">Swap</button>` : ""}
+            ${fromPos ? `<button type="button" class="mini-btn" data-rep-mswap="${esc(r.symbol)}" data-rep-fsym="${esc(fromSym)}" data-rep-side="${esc(r.side || "long")}">Chart</button>` : ""}
+            <button type="button" class="mini-btn" data-inspect-crash="${esc(r.symbol)}" title="Inspect in Perpetuals">${icon("arrowUpRight")}</button>
           </div>
         </div>
       </div>`;
@@ -406,9 +379,9 @@ function renderReplacementsHtml(reps, currentName, fromPos = null, venue = "spot
     .join("")}</div>`;
 
   if (openByDefault) {
-    return `<div class="wb-card"><h4>Crash Dips Replacements for ${esc(currentName)}</h4>${listHtml}</div>`;
+    return `<div class="wb-card"><h4>Perpetuals-scan replacements for ${esc(currentName)}</h4>${listHtml}</div>`;
   }
-  return `<details class="pf-more"><summary>${icon("chevron")}Crash Dips alternatives (${reps.length})</summary><div class="pf-more-body">${listHtml}</div></details>`;
+  return `<details class="pf-more"><summary>${icon("chevron")}Perpetuals-scan alternatives (${reps.length})</summary><div class="pf-more-body">${listHtml}</div></details>`;
 }
 
 function buildHealthSummaryText(counts) {
@@ -426,14 +399,14 @@ function renderPortfolio() {
   const d = pstate.data;
   const creds = d?.credentials || pstate.status?.credentials || {};
 
-  if (!creds.any_configured && !d?.connected) {
+  if (!creds.futures_configured && !d?.connected) {
     root.innerHTML = `
       <div class="pf-shell">
         <section class="context pf-hero">
           <div class="ctx-lead">
-            <div class="phase-row"><span class="spot-badge">Kraken Pro</span></div>
+            <div class="phase-row"><span class="perp-badge">Kraken Futures</span></div>
             <h1>Portfolio</h1>
-            <p>Connect read-only Kraken Pro API keys to track balances, risk, and Crash Dips ideas.</p>
+            <p>Connect a Kraken Futures API key to track margin, open perps, risk, and Perpetuals-scan ideas.</p>
           </div>
         </section>
         <section class="crash-workbench" id="pfSetupSlot"></section>
@@ -443,13 +416,13 @@ function renderPortfolio() {
     return;
   }
 
-  if (!d || (!d.connected && creds.any_configured)) {
+  if (!d || (!d.connected && creds.futures_configured)) {
     root.innerHTML = `
       <div class="pf-shell">
         <section class="context pf-hero">
           <div class="ctx-lead">
             <h1>Portfolio</h1>
-            <p>${pstate.syncing ? "Syncing live Kraken Pro balances and positions…" : "Ready to sync Kraken Pro."}</p>
+            <p>${pstate.syncing ? "Syncing live Kraken Futures account and positions…" : "Ready to sync Kraken Futures."}</p>
           </div>
           <div class="crash-ctrl">
             <button type="button" class="scan" id="pfSyncNowBtn">${icon("refresh")}Sync</button>
@@ -469,25 +442,14 @@ function renderPortfolio() {
   }
 
   const comb = d.combined || {};
-  const spot = d.spot || {};
-  const spotSum = spot.summary || {};
   const deriv = d.derivatives || {};
   const derivAcct = deriv.account || {};
   const audit = d.audit || {};
   const cs = d.crash_scans || {};
   const counts = audit.action_counts || {};
   const venueErrs = Object.entries(d.venue_errors || {});
-  const allWarnings = [...(spot.warnings || []), ...(deriv.warnings || [])];
-
-  const hasBasicOnly =
-    (spot.positions || []).some((p) => p.asset_type !== "fiat" && p.asset_type !== "stablecoin" && p.analysis_depth === "basic") ||
-    (deriv.positions || []).some((p) => p.analysis_depth === "basic");
-
-  const modeSwitch = `<div class="mode-switch" role="group" aria-label="Portfolio venue filter">
-    <button type="button" data-pfmode="all" class="${pstate.viewMode === "all" ? "on" : ""}">All</button>
-    <button type="button" data-pfmode="derivatives" class="${pstate.viewMode === "derivatives" ? "on" : ""}">Derivatives (${derivAcct.position_count || 0})</button>
-    <button type="button" data-pfmode="spot" class="${pstate.viewMode === "spot" ? "on" : ""}">Spot (${spotSum.position_count || 0})</button>
-  </div>`;
+  const allWarnings = deriv.warnings || [];
+  const hasBasicOnly = (deriv.positions || []).some((p) => p.analysis_depth === "basic");
 
   const stamp = comb.analyzed_at
     ? `Analyzed ${ago(comb.analyzed_at)}`
@@ -496,29 +458,24 @@ function renderPortfolio() {
       : "";
 
   const connDots = `<div class="pf-conn-dots">
-    <span class="pf-conn-dot ${comb.spot_connected ? "on" : ""}"><i></i>Spot</span>
     <span class="pf-conn-dot ${comb.futures_connected ? "on" : ""}"><i></i>Futures</span>
   </div>`;
 
   const allocSegments = buildAllocBarHtml(d);
-  const showSpotKpi = comb.spot_connected && ((spotSum.total_value_eur || 0) > 1.0 || !comb.futures_connected);
-  const showVenueSplit = (spotSum.total_value_eur || 0) > 1.0 && (derivAcct.margin_equity_eur || 0) > 1.0;
 
-  const missingCrashScans = !cs.spot_count || !cs.perp_count;
-  const crashScanBanner = missingCrashScans
+  const crashScanBanner = !cs.perp_count
     ? `<div class="pf-scan-banner">
-        <span>Crash Dips scans power replacements:</span>
-        ${!cs.spot_count ? `<button type="button" class="mini-btn" data-run-crash="spot">Scan Spot</button>` : `<span class="mini up">Spot ready (${cs.spot_count})</span>`}
-        ${!cs.perp_count ? `<button type="button" class="mini-btn" data-run-crash="perps">Scan Perps</button>` : `<span class="mini up">Perps ready (${cs.perp_count})</span>`}
+        <span>The Perpetuals scan powers replacements:</span>
+        <button type="button" class="mini-btn" data-run-crash="perps">Scan Perps</button>
       </div>`
     : "";
 
   const kpisHtml = `
     <div class="pf-kpis">
       <div class="pf-kpi">
-        <div class="k">Total Value</div>
+        <div class="k">Equity</div>
         <div class="v">${fmtEur(comb.total_value_eur, 2)}</div>
-        <div class="s">${showVenueSplit ? `Spot ${fmtEur(spotSum.total_value_eur, 0)} · Perps ${fmtEur(derivAcct.margin_equity_eur, 0)}` : fmtPx(comb.total_value_usd)}</div>
+        <div class="s">${fmtPx(comb.total_value_usd)}</div>
       </div>
       <div class="pf-kpi">
         <div class="k">Unrealized P&amp;L</div>
@@ -529,11 +486,6 @@ function renderPortfolio() {
         <div class="k">Free Margin</div>
         <div class="v">${fmtEur(derivAcct.available_margin_eur, 2)}</div>
         <div class="s">Util ${fmtNum(derivAcct.margin_utilization_pct, 0)}% · ${fmtNum(derivAcct.account_leverage, 1)}x · <span class="${cls(derivAcct.est_daily_funding_eur)}">${fmtSignedEur(derivAcct.est_daily_funding_eur)}/d</span></div>
-      </div>` : ""}
-      ${showSpotKpi ? `<div class="pf-kpi">
-        <div class="k">Spot Cash</div>
-        <div class="v">${fmtEur(spotSum.cash_value_eur, 0)}</div>
-        <div class="s">${fmtNum(spotSum.cash_pct, 0)}% cash (target ${audit.target_cash_pct ?? 20}%)</div>
       </div>` : ""}
       <div class="pf-kpi">
         <div class="k">Health</div>
@@ -549,14 +501,13 @@ function renderPortfolio() {
         <div class="pf-head">
           <div class="pf-head-left">
             <h1>Portfolio</h1>
-            ${modeSwitch}
             ${connDots}
             ${stamp ? `<span class="mini muted">${esc(stamp)}</span>` : ""}
           </div>
           <div class="pf-head-right">
             <button type="button" class="ghost" id="pfSyncBtn">${pstate.syncing ? "Syncing…" : `${icon("refresh")}Sync`}</button>
             <button type="button" class="scan ${pstate.analyzing ? "running" : ""}" id="pfAnalyzeBtn"><span class="scan-label">${pstate.analyzing ? "Cancel" : "Analyze"}</span></button>
-            <button type="button" class="ghost" id="pfSyncCapBtn" title="Sync Kraken balances to Remora capital settings">Sync Cap</button>
+            <button type="button" class="ghost" id="pfSyncCapBtn" title="Set Remora's capital to your Kraken Futures equity">Sync Cap</button>
             <button type="button" class="ghost" id="pfKeysBtn">${icon("gear")}Keys</button>
           </div>
         </div>
@@ -573,8 +524,7 @@ function renderPortfolio() {
 
       ${pstate.showKeysPanel ? `<section class="crash-workbench" id="pfKeysDrawerSlot"></section>` : ""}
       ${renderAlertsStripHtml(d)}
-      <section class="board" id="pfDerivsBoard" ${pstate.viewMode === "spot" || !comb.futures_connected ? "hidden" : ""}></section>
-      <section class="board" id="pfSpotBoard" ${pstate.viewMode === "derivatives" || !comb.spot_connected ? "hidden" : ""}></section>
+      <section class="board" id="pfDerivsBoard" ${!comb.futures_connected ? "hidden" : ""}></section>
       ${renderInsightsHtml(d)}
       ${renderOrdersLogHtml()}
     </div>
@@ -582,28 +532,19 @@ function renderPortfolio() {
 
   if (pstate.showKeysPanel) renderKrakenKeysControls($("#pfKeysDrawerSlot"));
   bindHeroEvents(root);
-  if (pstate.viewMode !== "spot" && comb.futures_connected) renderDerivsBoard();
-  if (pstate.viewMode !== "derivatives" && comb.spot_connected) renderSpotBoard();
+  if (comb.futures_connected) renderDerivsBoard();
 }
 
 function buildAllocBarHtml(d) {
   const comb = d.combined || {};
   const tot = Math.max(1.0, comb.total_value_eur || 0);
   const segs = [];
-  for (const p of (d.spot?.positions || []).slice(0, 8)) {
-    if ((p.value_eur || 0) < 1) continue;
-    const w = Math.max(3, (p.value_eur / tot) * 100);
-    const c = p.asset_type === "fiat" || p.asset_type === "stablecoin" ? "acc-seg" : "long";
-    segs.push(
-      `<div class="seg ${c}" style="width:${w}%" data-pfjump-venue="spot" data-pfjump-sym="${esc(p.asset)}" title="Spot ${esc(p.display)}: ${fmtEur(p.value_eur)}">${esc(p.display)} <small>${p.value_eur.toFixed(0)}€</small></div>`
-    );
-  }
   for (const p of (d.derivatives?.positions || []).slice(0, 6)) {
     const mgn = p.margin_used_eur || 0;
     if (mgn < 1) continue;
     const w = Math.max(3, (mgn / tot) * 100);
     segs.push(
-      `<div class="seg ${p.side}" style="width:${w}%" data-pfjump-venue="derivatives" data-pfjump-sym="${esc(p.symbol)}" title="Perp ${esc(p.display)} (${p.side.toUpperCase()}): Margin ${fmtEur(mgn)} @ ${p.leverage}x">${esc(p.display)} <small>${p.side === "long" ? "L" : "S"} ${mgn.toFixed(0)}€</small></div>`
+      `<div class="seg ${p.side}" style="width:${w}%" data-pfjump-sym="${esc(p.symbol)}" title="Perp ${esc(p.display)} (${p.side.toUpperCase()}): Margin ${fmtEur(mgn)} @ ${p.leverage}x">${esc(p.display)} <small>${p.side === "long" ? "L" : "S"} ${mgn.toFixed(0)}€</small></div>`
     );
   }
   if (!segs.length) return "";
@@ -619,7 +560,7 @@ function renderAlertsStripHtml(d) {
     .map((a) => {
       const isMissingStops = a.venue === "derivatives" && String(a.title || "").toLowerCase().includes("without a stop");
       const firstSym = String(a.symbol || "").split(",")[0].trim();
-      const hasSingleSym = Boolean(a.symbol && a.symbol !== "MARGIN" && !a.symbol.includes(",") && (a.venue === "derivatives" || a.venue === "spot"));
+      const hasSingleSym = Boolean(a.symbol && a.symbol !== "MARGIN" && !a.symbol.includes(",") && a.venue === "derivatives");
       return `<div class="pf-alert-row sev-${esc(a.severity)}">
         <div class="pf-alert-msg">
           ${icon("warn")}
@@ -638,16 +579,14 @@ function renderAlertsStripHtml(d) {
 function renderInsightsHtml(d) {
   const audit = d.audit || {};
   const rawSwaps = audit.top_swaps || [];
-  const idle = audit.idle_cash_ideas || [];
   const ai = d.ai_brief;
 
   // Order swaps by urgency (close/reduce first), max 3 rows
   const prio = { close: 0, close_rotate: 1, rotate: 2, reduce: 3, trim: 4, set_stop: 5 };
   const swaps = [...rawSwaps].sort((a, b) => (prio[a.current_action] ?? 9) - (prio[b.current_action] ?? 9)).slice(0, 3);
   pstate._auditSwaps = swaps;
-  pstate._auditIdle = idle;
 
-  if (!ai && !swaps.length && !idle.length) return "";
+  if (!ai && !swaps.length) return "";
 
   const aiHtml = ai
     ? `<details class="pf-ai-fold">
@@ -663,18 +602,17 @@ function renderInsightsHtml(d) {
       </details>`
     : "";
 
-  const oppsHtml = swaps.length || idle.length
+  const oppsHtml = swaps.length
     ? `<section class="crash-workbench pf-opp-sec">
-        <div class="pf-subhead"><h3>Opportunities</h3><span class="mini muted">From Crash Dips</span></div>
+        <div class="pf-subhead"><h3>Opportunities</h3><span class="mini muted">From the Perpetuals scan</span></div>
         <div class="pf-opp-list">
           ${swaps
             .map((sw, idx) => {
               const rep = sw.replacement || {};
-              const repSym = rep.underlying || rep.display || rep.symbol;
-              const canDirectSwap = (sw.venue === "derivatives" && rep.mode === "perps") || (sw.venue === "spot" && rep.mode !== "perps");
-              const edgeTxt = rep.mode === "perps" && rep.expected_r != null
+              const repSym = rep.display || rep.symbol;
+              const edgeTxt = rep.expected_r != null
                 ? `Score ${rep.score} · ${rep.expected_r >= 0 ? "+" : ""}${rep.expected_r}R`
-                : `Score ${rep.score}${rep.upside_pct != null ? ` · +${rep.upside_pct}%` : ""}`;
+                : `Score ${rep.score}`;
               return `<div class="pf-opp-row">
                 <div class="pf-opp-main">
                   <b>${esc(sw.current_display)}</b>
@@ -685,29 +623,12 @@ function renderInsightsHtml(d) {
                   <span class="mini muted">${esc(edgeTxt)}</span>
                 </div>
                 <div class="pf-opp-acts">
-                  ${canDirectSwap ? `<button type="button" class="mini-btn act-primary" data-pf-qswap="${idx}">Swap</button>` : ""}
-                  ${canDirectSwap ? `<button type="button" class="mini-btn" data-pf-mswap="${idx}">Chart</button>` : ""}
-                  <button type="button" class="mini-btn" data-inspect-crash="${esc(rep.mode === "perps" ? rep.symbol : repSym)}" data-inspect-mode="${esc(rep.mode)}" title="Inspect in Crash Dips">${icon("arrowUpRight")}</button>
+                  <button type="button" class="mini-btn act-primary" data-pf-qswap="${idx}">Swap</button>
+                  <button type="button" class="mini-btn" data-pf-mswap="${idx}">Chart</button>
+                  <button type="button" class="mini-btn" data-inspect-crash="${esc(rep.symbol)}" title="Inspect in Perpetuals">${icon("arrowUpRight")}</button>
                 </div>
               </div>`;
             })
-            .join("")}
-          ${idle
-            .slice(0, 3)
-            .map(
-              (c, idx) => `<div class="pf-opp-row">
-                <div class="pf-opp-main">
-                  <span class="arch-pill">Idle Cash</span>
-                  <b>${esc(c.underlying)}</b>
-                  <span class="mini muted">Score ${c.score} · Target +${c.upside_pct ?? "–"}%</span>
-                </div>
-                <div class="pf-opp-acts">
-                  <button type="button" class="mini-btn act-primary" data-pf-qidle="${idx}">Buy T1 (${fmtEur(Math.round((c.suggested_eur || 150) * 0.4), 0)})</button>
-                  <button type="button" class="mini-btn" data-pf-midle="${idx}">Chart</button>
-                  <button type="button" class="mini-btn" data-inspect-crash="${esc(c.underlying)}" data-inspect-mode="spot" title="Inspect in Crash Dips">${icon("arrowUpRight")}</button>
-                </div>
-              </div>`
-            )
             .join("")}
         </div>
       </section>`
@@ -855,25 +776,25 @@ function renderDerivsBoard() {
     const rq = e.target.closest("[data-rep-qswap]");
     if (rq) {
       e.stopPropagation();
-      executeSwapAction(rq.dataset.repFvenue, rq.dataset.repFsym, rq.dataset.repQswap, rq.dataset.repSide || "long", false);
+      executeSwapAction(rq.dataset.repFsym, rq.dataset.repQswap, rq.dataset.repSide || "long", false);
       return;
     }
     const rm = e.target.closest("[data-rep-mswap]");
     if (rm) {
       e.stopPropagation();
-      executeSwapAction(rm.dataset.repFvenue, rm.dataset.repFsym, rm.dataset.repMswap, rm.dataset.repSide || "long", true);
+      executeSwapAction(rm.dataset.repFsym, rm.dataset.repMswap, rm.dataset.repSide || "long", true);
       return;
     }
     const cn = e.target.closest("[data-pf-cancel]");
     if (cn) {
       e.stopPropagation();
-      cancelKrakenOrder(cn.dataset.pfCancel, cn.dataset.oid, cn.dataset.osym);
+      cancelKrakenOrder(cn.dataset.oid, cn.dataset.osym);
       return;
     }
     const inspect = e.target.closest("[data-inspect-crash]");
     if (inspect) {
       e.stopPropagation();
-      pstate.callbacks.onInspectInCrash?.(inspect.dataset.inspectCrash, inspect.dataset.inspectMode || "perps");
+      pstate.callbacks.onInspectInCrash?.(inspect.dataset.inspectCrash);
       return;
     }
     const tr = e.target.closest("tr.row");
@@ -937,7 +858,7 @@ function derivDetailHtml(p) {
     h.flip_opportunity && op
       ? `<button type="button" class="mini-btn act-danger" data-dmodal="flip" data-sym="${esc(p.symbol)}">Flip…</button>`
       : `<button type="button" class="mini-btn act-danger" data-dmodal="close_reduce" data-sym="${esc(p.symbol)}">Close…</button>`,
-    `<button type="button" class="mini-btn" data-inspect-crash="${esc(p.symbol)}" data-inspect-mode="perps" title="Open in Crash Dips">${icon("arrowUpRight")}Crash Dips</button>`,
+    `<button type="button" class="mini-btn" data-inspect-crash="${esc(p.symbol)}" title="Open in Perpetuals">${icon("arrowUpRight")}Perpetuals</button>`,
   ].filter(Boolean).join("");
 
   const pros = (h.reasons_to_hold || []).slice(0, 2);
@@ -946,7 +867,7 @@ function derivDetailHtml(p) {
     ? `<ul class="pf-pts">${pros.map((x) => `<li class="pro">${esc(x)}</li>`).join("")}${cons.map((x) => `<li class="con">${esc(x)}</li>`).join("")}</ul>`
     : "";
 
-  const repsHtml = renderReplacementsHtml(p.replacements, p.display, p, "derivatives", Boolean(h.needs_replacement));
+  const repsHtml = renderReplacementsHtml(p.replacements, p.display, p, Boolean(h.needs_replacement));
 
   return `<div class="panel pf-detail">
     <div class="pf-detail-head">
@@ -1014,335 +935,7 @@ function derivDetailHtml(p) {
   </div>`;
 }
 
-// ---------- Spot Holdings Table & Detail ----------
-function filteredSpotRows() {
-  const spot = pstate.data?.spot || {};
-  const list = pstate.spotFilter.hideDust
-    ? [...(spot.positions || [])]
-    : [...(spot.positions || []), ...(spot.dust_positions || [])];
-  const { kind, q } = pstate.spotFilter;
-  const qq = q.trim().toLowerCase();
-  const out = list.filter((p) => {
-    if (qq) {
-      const hay = `${p.asset} ${p.display} ${p.underlying} ${p.xstock || ""} ${p.asset_type}`.toLowerCase();
-      if (!hay.includes(qq)) return false;
-    }
-    const act = p.health?.action || "hold";
-    if (kind === "action" && !["close", "rotate", "trim", "deploy_excess"].includes(act)) return false;
-    if (kind === "xstock" && p.asset_type !== "xstock") return false;
-    if (kind === "crypto" && p.asset_type !== "crypto" && p.asset_type !== "commodity") return false;
-    if (kind === "cash" && p.asset_type !== "fiat" && p.asset_type !== "stablecoin") return false;
-    return true;
-  });
-  const { key, asc } = pstate.spotSort;
-  out.sort((a, b) => {
-    const val = (r) => {
-      switch (key) {
-        case "asset": return r.display;
-        case "value": return r.value_eur;
-        case "pnl": return r.unrealized_pnl_eur;
-        case "health": return r.health?.health_score;
-      }
-      return 0;
-    };
-    const va = val(a), vb = val(b);
-    const d = typeof va === "string" ? String(va).localeCompare(String(vb)) : (va ?? -1e9) - (vb ?? -1e9);
-    return asc ? d : -d;
-  });
-  return out;
-}
-
-function renderSpotBoard() {
-  const board = $("#pfSpotBoard");
-  if (!board) return;
-  const spot = pstate.data?.spot || {};
-  const spotSum = spot.summary || {};
-  const futConn = Boolean(pstate.data?.combined?.futures_connected);
-  const totalCount = (spot.positions || []).length;
-  const dustCount = (spot.dust_positions || []).length;
-
-  // In "All" mode when Futures is active and Spot is empty (< 1 €), collapse Spot into a quiet strip
-  if (pstate.viewMode === "all" && futConn && totalCount === 0 && (spotSum.total_value_eur || 0) <= 1.0) {
-    board.innerHTML = `<div class="pf-empty-strip">
-      <span><b>Spot</b> · 0 positions${dustCount ? ` (${dustCount} dust &lt; 1 €)` : ""}</span>
-      <button type="button" class="mini-btn" id="pfShowSpotBtn">Show Spot</button>
-    </div>`;
-    $("#pfShowSpotBtn", board)?.addEventListener("click", () => {
-      pstate.viewMode = "spot";
-      pstate.spotFilter.kind = "all";
-      pstate.spotFilter.hideDust = false;
-      renderPortfolio();
-    });
-    return;
-  }
-
-  const rows = filteredSpotRows();
-  board.innerHTML = `
-    <div class="filters pf-board-head">
-      <b>Spot</b>
-      <div class="chips" data-sfilter="kind">
-        <button data-v="all" class="${pstate.spotFilter.kind === "all" ? "on" : ""}">All (${totalCount})</button>
-        <button data-v="action" class="${pstate.spotFilter.kind === "action" ? "on" : ""}">Action</button>
-        <button data-v="xstock" class="${pstate.spotFilter.kind === "xstock" ? "on" : ""}">xStocks</button>
-        <button data-v="crypto" class="${pstate.spotFilter.kind === "crypto" ? "on" : ""}">Crypto</button>
-        <button data-v="cash" class="${pstate.spotFilter.kind === "cash" ? "on" : ""}">Cash</button>
-      </div>
-      <label class="mini muted" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer">
-        <input type="checkbox" id="pfHideDustChk" ${pstate.spotFilter.hideDust ? "checked" : ""} /> Hide dust (&lt;1€)
-      </label>
-      <input type="search" id="pfSpotSearch" placeholder="Search…" value="${esc(pstate.spotFilter.q)}" autocomplete="off" />
-      <div class="count">${rows.length}</div>
-    </div>
-    <div class="table-wrap">
-      <table class="grid pf-grid" id="pfSpotGrid">
-        <thead>
-          <tr>
-            <th data-ssort="asset">Asset</th>
-            <th data-ssort="value" class="num">Value</th>
-            <th class="num">Price</th>
-            <th data-ssort="pnl" class="num">P&amp;L</th>
-            <th data-ssort="health" class="num">Health</th>
-            <th>Action</th>
-          </tr>
-        </thead>
-        <tbody id="pfSpotRows">${rows.map(spotRowHtml).join("")}</tbody>
-      </table>
-      ${!rows.length ? `<div class="empty"><h2>No Spot holdings</h2><p>${dustCount ? `${dustCount} dust balances hidden (<1 €).` : "Spot balance is empty."}</p></div>` : ""}
-    </div>
-  `;
-
-  $$("[data-ssort]", board).forEach((th) => {
-    th.classList.toggle("sorted", th.dataset.ssort === pstate.spotSort.key);
-    th.classList.toggle("asc", th.dataset.ssort === pstate.spotSort.key && pstate.spotSort.asc);
-    th.addEventListener("click", () => {
-      const k = th.dataset.ssort;
-      pstate.spotSort = { key: k, asc: pstate.spotSort.key === k ? !pstate.spotSort.asc : k === "asset" };
-      renderSpotBoard();
-    });
-  });
-  $$("[data-sfilter] button", board).forEach((b) =>
-    b.addEventListener("click", () => {
-      pstate.spotFilter.kind = b.dataset.v;
-      renderSpotBoard();
-    })
-  );
-  $("#pfHideDustChk", board)?.addEventListener("change", (e) => {
-    pstate.spotFilter.hideDust = e.target.checked;
-    renderSpotBoard();
-  });
-  $("#pfSpotSearch", board)?.addEventListener("input", (e) => {
-    pstate.spotFilter.q = e.target.value;
-    renderSpotBoard();
-  });
-  $("#pfSpotRows", board)?.addEventListener("click", (e) => {
-    const sq = e.target.closest("[data-squick]");
-    if (sq) {
-      e.stopPropagation();
-      handleSpotQuick(sq.dataset.asset, sq.dataset.squick);
-      return;
-    }
-    const sm = e.target.closest("[data-smodal]");
-    if (sm) {
-      e.stopPropagation();
-      openSpotModal(sm.dataset.asset, sm.dataset.smodal);
-      return;
-    }
-    const rq = e.target.closest("[data-rep-qswap]");
-    if (rq) {
-      e.stopPropagation();
-      executeSwapAction(rq.dataset.repFvenue, rq.dataset.repFsym, rq.dataset.repQswap, rq.dataset.repSide || "long", false);
-      return;
-    }
-    const rm = e.target.closest("[data-rep-mswap]");
-    if (rm) {
-      e.stopPropagation();
-      executeSwapAction(rm.dataset.repFvenue, rm.dataset.repFsym, rm.dataset.repMswap, rm.dataset.repSide || "long", true);
-      return;
-    }
-    const cn = e.target.closest("[data-pf-cancel]");
-    if (cn) {
-      e.stopPropagation();
-      cancelKrakenOrder(cn.dataset.pfCancel, cn.dataset.oid, cn.dataset.osym);
-      return;
-    }
-    const inspect = e.target.closest("[data-inspect-crash]");
-    if (inspect) {
-      e.stopPropagation();
-      pstate.callbacks.onInspectInCrash?.(inspect.dataset.inspectCrash, inspect.dataset.inspectMode || "spot");
-      return;
-    }
-    const tr = e.target.closest("tr.row");
-    if (tr) {
-      const a = tr.dataset.sasset;
-      if (pstate.spotOpen.has(a)) pstate.spotOpen.delete(a);
-      else pstate.spotOpen.add(a);
-      renderSpotBoard();
-    }
-  });
-  rows.forEach((p) => {
-    if (pstate.spotOpen.has(p.asset) && p.analysis) {
-      drawPortfolioSpotChart(`pfSChart_${p.asset}`, p);
-    }
-  });
-}
-
-function spotRowHtml(p) {
-  const h = p.health || {};
-  const isCash = p.asset_type === "fiat" || p.asset_type === "stablecoin";
-  const isOpen = pstate.spotOpen.has(p.asset);
-  const typeLbl = { xstock: "xStock", crypto: "Crypto", commodity: "Commodity", stablecoin: "Stable", fiat: "Cash" }[p.asset_type] || p.asset_type;
-  const rowTradeBtn = !isCash && p.pair
-    ? `<button type="button" class="mini-btn" data-smodal="protect" data-asset="${esc(p.asset)}">Trade</button>`
-    : "";
-
-  return `<tr class="row ${isOpen ? "open" : ""}" data-sasset="${esc(p.asset)}">
-    <td>
-      <div class="pf-pos-cell">
-        <b>${esc(p.display)}</b>
-        <span class="arch-pill">${esc(typeLbl)}</span>
-        ${p.staked_qty > 0 ? `<span class="trad-pill tbook">Staked</span>` : ""}
-      </div>
-    </td>
-    <td class="num"><b>${fmtEur(p.value_eur, 2)}</b><span class="exp-pct">${fmtNum(p.weight_pct, 1)}% · ${fmtQty(p.qty)}</span></td>
-    <td class="num"><b>${isCash ? fmtEur(p.price_eur, 3) : fmtPx(p.price_usd)}</b>${p.avg_entry_usd ? `<span class="exp-pct">Avg ${fmtPx(p.avg_entry_usd)}</span>` : ""}</td>
-    <td class="num ${cls(p.unrealized_pnl_eur)}">${isCash ? "–" : p.unrealized_pnl_eur != null ? `<b>${fmtSignedEur(p.unrealized_pnl_eur)}</b><span class="exp-pct">${fmtPct(p.unrealized_pnl_pct, 1, true)}</span>` : `<span class="muted">–</span>`}</td>
-    <td class="num">${healthBadgeHtml(h)}${!isCash && h.thesis_score != null && h.execution_score != null ? `<span class="exp-pct">Setup ${Math.round(h.thesis_score)} · Fit ${Math.round(h.execution_score)}</span>` : ""}</td>
-    <td><div class="pf-row-acts">${actionPillHtml(h)}${rowTradeBtn}</div></td>
-  </tr>
-  <tr class="detail"><td colspan="6"><div class="expander ${isOpen ? "open" : ""}"><div>${isOpen ? spotDetailHtml(p) : ""}</div></div></td></tr>`;
-}
-
-function spotDetailHtml(p) {
-  const h = p.health || {};
-  const an = p.analysis || {};
-  const sp = an.spot_plan;
-  const nar = an.narrative || {};
-  const cat = an.catalysts || {};
-  const vm = an.valuation_metrics || {};
-  const isCash = p.asset_type === "fiat" || p.asset_type === "stablecoin";
-  const inspectSym = p.asset_type === "xstock" ? p.underlying : p.asset;
-  const inspectMode = p.asset_type === "xstock" ? "spot" : "perps";
-  const hasBook = !isCash && Boolean(p.pair);
-
-  const actButtons = [
-    hasBook && h.action === "hold_add" && sp?.tranches?.[1] ? `<button type="button" class="mini-btn act-primary" data-squick="t2" data-asset="${esc(p.asset)}">${icon("bolt")}Stage T2 (${fmtPx(sp.tranches[1].price)})</button>` : "",
-    hasBook && h.action === "trim" && (p.available_qty || p.qty) > 0 ? `<button type="button" class="mini-btn" data-squick="trim30" data-asset="${esc(p.asset)}">Trim 30%</button>` : "",
-    hasBook ? `<button type="button" class="mini-btn" data-smodal="protect" data-asset="${esc(p.asset)}">Chart &amp; SL/TP</button>` : "",
-    hasBook ? `<button type="button" class="mini-btn act-danger" data-smodal="close_reduce" data-asset="${esc(p.asset)}">Sell…</button>` : "",
-    !isCash ? `<button type="button" class="mini-btn" data-inspect-crash="${esc(inspectSym)}" data-inspect-mode="${inspectMode}" title="Open in Crash Dips">${icon("arrowUpRight")}Crash Dips</button>` : "",
-  ].filter(Boolean).join("");
-
-  const pros = (h.reasons_to_hold || []).slice(0, 2);
-  const cons = (h.risks_and_warnings || []).slice(0, 3);
-  const ptsHtml = pros.length || cons.length
-    ? `<ul class="pf-pts">${pros.map((x) => `<li class="pro">${esc(x)}</li>`).join("")}${cons.map((x) => `<li class="con">${esc(x)}</li>`).join("")}</ul>`
-    : "";
-
-  const repsHtml = renderReplacementsHtml(p.replacements, p.display, p, "spot", Boolean(h.needs_replacement));
-
-  return `<div class="panel pf-detail">
-    <div class="pf-detail-head">
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        ${actionPillHtml(h)}
-        ${healthBadgeHtml(h)}
-        <span class="pf-next">${esc(h.next_step || h.summary || "")}</span>
-      </div>
-      ${actButtons ? `<div class="pf-detail-btns">${actButtons}</div>` : ""}
-    </div>
-
-    <div class="verdict">
-      ${renderSubScoreBars(h.sub_scores, [
-        ["setup", "Crash Dips Setup", "50%"],
-        ["safety", "Safety", "25%"],
-        ["portfolio_fit", "Portfolio Fit", "15%"],
-        ["technical", "Technicals", "10%"],
-      ])}
-
-      ${ptsHtml}
-
-      ${an.score != null ? `<details class="pf-more">
-        <summary>${icon("chevron")}Thesis &amp; Catalysts (${an.score}/100${an.archetype ? ` · ${esc(an.archetype)}` : ""})</summary>
-        <div class="pf-more-body">
-          ${nar.thesis ? `<p class="mini" style="margin:0 0 8px">${esc(nar.thesis)}</p>` : ""}
-          ${(cat.red_flags || []).length ? `<div class="flags">${cat.red_flags.map((rf) => `<span>${icon("warn")} ${esc(rf.label)}</span>`).join("")}</div>` : ""}
-        </div>
-      </details>` : ""}
-
-      ${repsHtml}
-    </div>
-
-    <div class="ticket">
-      <div class="terms">
-        <div><div class="k">Available / Total</div><div class="v">${fmtQty(p.available_qty)} / ${fmtQty(p.qty)}</div></div>
-        <div><div class="k">Avg Cost</div><div class="v">${p.avg_entry_usd ? fmtPx(p.avg_entry_usd) : "–"}</div></div>
-        <div><div class="k">Target</div><div class="v up">${vm.target_mean ? fmtPx(vm.target_mean) : sp?.target ? fmtPx(sp.target) : "–"}</div></div>
-      </div>
-      ${sp ? `<div class="wb-card">
-        <h4>Crash Dips Tranches</h4>
-        <div class="tranches">${(sp.tranches || []).map((t) => `<div class="tr-row"><span><b>${esc(t.label)}</b></span><b>${fmtPx(t.price)}</b></div>`).join("")}</div>
-      </div>` : ""}
-      ${(p.open_orders || []).length ? `<div class="wb-card"><h4>Open Orders</h4><table class="kv"><tr><th>Side</th><th>Type</th><th class="num">Price</th><th class="num">Vol</th><th class="num"></th></tr>${p.open_orders.map((o) => `<tr><td>${esc(o.side)}</td><td>${esc(o.order_type)}</td><td class="num">${fmtPx(o.price)}</td><td class="num">${fmtQty(o.vol)}</td><td class="num"><button type="button" class="mini-btn act-danger" data-pf-cancel="spot" data-oid="${esc(o.order_id)}" data-osym="${esc(p.pair || p.asset)}">Cancel</button></td></tr>`).join("")}</table></div>` : ""}
-      ${(an.chart?.length || an.chart_1d?.length) ? `<div class="chart"><svg id="pfSChart_${esc(p.asset)}"></svg></div>` : ""}
-    </div>
-  </div>`;
-}
-
 // ---------- SVG Charts ----------
-function drawPortfolioSpotChart(svgId, pos) {
-  const svg = document.getElementById(svgId);
-  if (!svg) return;
-  const an = pos.analysis || {};
-  const full = an.chart || an.chart_1d || [];
-  const W = Math.max(300, Math.round(svg.clientWidth || 540));
-  const H = Math.round(svg.clientHeight || 190);
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  if (!full.length) return;
-  const data = full.slice(-110);
-  const sp = an.spot_plan || {};
-  const padR = 88, padT = 10, padB = 20, plotW = W - padR;
-
-  let lo = Math.min(...data.map((d) => d[3]));
-  let hi = Math.max(...data.map((d) => d[2]));
-  for (const v of [pos.avg_entry_usd, sp.target, sp.invalidation]) {
-    if (v && v > 0) {
-      lo = Math.min(lo, v);
-      hi = Math.max(hi, v);
-    }
-  }
-  const span = hi - lo || hi * 0.02;
-  lo -= span * 0.05;
-  hi += span * 0.05;
-  const y = (v) => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
-  const cw = plotW / data.length;
-  const css = getComputedStyle(document.documentElement);
-  const gv = (k) => css.getPropertyValue(k).trim();
-  const up = gv("--up"), down = gv("--down"), faint = gv("--faint"), grid = gv("--line-soft"), ink = gv("--bg");
-
-  let g = "";
-  const step = niceStep((hi - lo) / 5);
-  for (let t = Math.ceil(lo / step) * step; t <= hi; t += step) {
-    g += `<line x1="0" x2="${plotW}" y1="${y(t)}" y2="${y(t)}" stroke="${grid}" stroke-width="1"/><text x="${plotW + 6}" y="${y(t) + 4}" fill="${faint}" font-size="10.5">${fmtPx(t)}</text>`;
-  }
-  data.forEach((d, i) => {
-    const [, o, h, l, c] = d;
-    const x = i * cw + cw / 2;
-    const col = c >= o ? up : down;
-    g += `<line x1="${x}" x2="${x}" y1="${y(h)}" y2="${y(l)}" stroke="${col}" stroke-width="1"/><rect x="${x - cw * 0.34}" y="${y(Math.max(o, c))}" width="${Math.max(1, cw * 0.68)}" height="${Math.max(1, Math.abs(y(o) - y(c)))}" fill="${col}"/>`;
-  });
-
-  const lvls = [
-    [sp.target, up, "Tgt", "4 3", ink],
-    [pos.avg_entry_usd, "#f59e0b", "Avg", "2 3", ink],
-    [sp.invalidation, down, "Inv", "4 3", ink],
-  ].filter((x) => x[0] > 0);
-  const tags = lvls.map((l) => ({ l, ty: y(l[0]) })).sort((a, b) => a.ty - b.ty);
-  for (let i = 1; i < tags.length; i++) if (tags[i].ty - tags[i - 1].ty < 16) tags[i].ty = tags[i - 1].ty + 16;
-  for (const { l: [val, col, lbl, dash, txt], ty } of tags) {
-    g += `<line x1="0" x2="${plotW}" y1="${y(val)}" y2="${y(val)}" stroke="${col}" stroke-width="1.2" stroke-dasharray="${dash}"/><rect x="${plotW + 2}" y="${ty - 8}" width="${padR - 4}" height="15" rx="2" fill="${col}"/><text x="${plotW + 5}" y="${ty + 3}" fill="${txt}" font-size="10" font-weight="600">${lbl} ${fmtPx(val).replace("$", "")}</text>`;
-  }
-  svg.innerHTML = g;
-}
-
 function drawPortfolioPerpChart(svgId, pos) {
   const svg = document.getElementById(svgId);
   if (!svg) return;
@@ -1407,12 +1000,6 @@ function findDerivPos(sym) {
   return (pstate.data?.derivatives?.positions || []).find((p) => String(p.symbol || "").toUpperCase() === u);
 }
 
-function findSpotPos(asset) {
-  const u = String(asset || "").toUpperCase();
-  const s = pstate.data?.spot || {};
-  return [...(s.positions || []), ...(s.dust_positions || [])].find((p) => String(p.asset || "").toUpperCase() === u);
-}
-
 async function handleDerivQuick(sym, kind) {
   const p = findDerivPos(sym);
   if (!p) return;
@@ -1470,95 +1057,12 @@ function openDerivModal(sym, mode = "protect", extraDefaults = {}) {
   });
 }
 
-async function handleSpotQuick(asset, kind) {
-  const p = findSpotPos(asset);
-  if (!p) return;
-  const eurusd = pstate.data?.combined?.eurusd || 1.08;
-  const sp = p.analysis?.spot_plan;
-  const assetClass = p.asset_type === "xstock" ? "tokenized_asset" : null;
-  const pair = p.pair || `${p.xstock || p.asset}/USD`;
-  if (kind === "trim30") {
-    const qty = Number(((p.available_qty || p.qty || 0) * 0.30).toFixed(6));
-    if (qty <= 0) return;
-    await pstate.callbacks.onQuickExecute?.(
-      "/api/trade/spot/order",
-      { pair, asset_class: assetClass, side: "sell", order_type: "market", volume: qty, eurusd },
-      { label: `Trim 30% ${p.display}`, onSuccess: () => refreshOrderLog() }
-    );
-    return;
-  }
-  if ((kind === "t2" || kind === "t2t3") && sp?.tranches?.length >= 2) {
-    const list = kind === "t2" ? [sp.tranches[1]] : sp.tranches.slice(1, 3);
-    await pstate.callbacks.onQuickExecute?.(
-      "/api/trade/spot/order",
-      { pair, asset_class: assetClass, side: "buy", order_type: "limit", tranches: list, eurusd },
-      { label: `Stage ${kind === "t2" ? "T2" : "T2+T3"} Limit ${p.display}`, onSuccess: () => refreshOrderLog() }
-    );
-  }
-}
-
-function openSpotModal(asset, mode = "protect", extraDefaults = {}) {
-  const p = findSpotPos(asset);
-  if (!p) return;
-  const sp = p.analysis?.spot_plan;
-  pstate.callbacks.onOpenTradeModal?.({
-    venue: "spot",
-    symbol: p.asset,
-    mode,
-    defaults: mode === "open_spot" && sp ? { spot_eur: sp.alloc_eur, tranches: sp.tranches, ...extraDefaults } : extraDefaults,
-    onExecuted: () => refreshOrderLog(),
-  });
-}
-
-async function handleIdleAction(idx, mode) {
-  const c = (pstate._auditIdle || [])[idx];
-  if (!c) return;
-  const sym = c.xstock || c.underlying;
-  const eurusd = pstate.data?.combined?.eurusd || 1.08;
-  const pair = c.xstock ? `${c.xstock}/USD` : `${c.underlying}/USD`;
-  const assetClass = c.xstock ? "tokenized_asset" : null;
-  if (mode === "modal") {
-    pstate.callbacks.onOpenTradeModal?.({
-      venue: "spot",
-      symbol: sym,
-      mode: "open_spot",
-      defaults: { spot_eur: c.suggested_eur, take_profit: c.target },
-      onExecuted: () => refreshOrderLog(),
-    });
-    return;
-  }
-  if (mode === "tranches") {
-    const px1 = c.entry_now || 100;
-    const tot = c.suggested_eur || 150;
-    const tranches = [
-      { label: "T1 Market/Now", eur: Math.round(tot * 0.4), price: Number(px1.toFixed(4)) },
-      { label: "T2 Dip (-4%)", eur: Math.round(tot * 0.35), price: Number((px1 * 0.96).toFixed(4)) },
-      { label: "T3 Deep (-8%)", eur: Math.round(tot * 0.25), price: Number((px1 * 0.92).toFixed(4)) },
-    ];
-    await pstate.callbacks.onQuickExecute?.(
-      "/api/trade/spot/order",
-      { pair, asset_class: assetClass, side: "buy", order_type: "limit", tranches, eurusd },
-      { label: `Stage 3-Tranche ${c.underlying}`, onSuccess: () => refreshOrderLog() }
-    );
-    return;
-  }
-  const px = c.entry_now || 0;
-  const eur = Math.round((c.suggested_eur || 150) * 0.4);
-  const vol = px > 0 ? Number(((eur * eurusd) / px).toFixed(6)) : 0;
-  if (!vol) return;
-  await pstate.callbacks.onQuickExecute?.(
-    "/api/trade/spot/order",
-    { pair, asset_class: assetClass, side: "buy", order_type: "market", volume: vol, price: px, eurusd },
-    { label: `Buy T1 ${c.underlying} (${fmtEur(eur, 0)})`, onSuccess: () => refreshOrderLog() }
-  );
-}
-
-async function executeSwapAction(fromVenue, fromSym, toSym, toSide = "long", openModal = false) {
-  const fromPos = fromVenue === "derivatives" ? findDerivPos(fromSym) : findSpotPos(fromSym);
+async function executeSwapAction(fromSym, toSym, toSide = "long", openModal = false) {
+  const fromPos = findDerivPos(fromSym);
   if (!fromPos) return;
   if (openModal) {
     pstate.callbacks.onOpenTradeModal?.({
-      venue: fromVenue,
+      venue: "derivatives",
       symbol: toSym,
       mode: "swap",
       side: toSide,
@@ -1568,68 +1072,47 @@ async function executeSwapAction(fromVenue, fromSym, toSym, toSide = "long", ope
     return;
   }
   try {
-    const ctx = await api(`/api/trade/context/${encodeURIComponent(fromVenue)}/${encodeURIComponent(toSym)}?tf=${fromVenue === "derivatives" ? "4h" : "1d"}&bars=60`);
+    const ctx = await api(`/api/trade/context/derivatives/${encodeURIComponent(toSym)}?tf=4h&bars=60`);
     const sp = ctx.spec || {};
     const an = ctx.analysis || {};
     const livePx = Number(ctx.ticker?.mark || ctx.ticker?.price || 0);
     const eurusd = pstate.data?.combined?.eurusd || 1.08;
-    if (fromVenue === "derivatives") {
-      const plan = (an.plans || {})[toSide] || an.recommended_plan || {};
-      const mgn = plan.margin_eur || fromPos.margin_used_eur || 50;
-      const lev = plan.leverage || fromPos.leverage || 3;
-      const size = plan.qty || (livePx > 0 ? Number(((mgn * lev * eurusd) / livePx).toFixed(4)) : 0);
-      await pstate.callbacks.onQuickExecute?.(
-        "/api/trade/swap",
-        {
-          venue: "derivatives",
-          close_spec: { symbol: fromPos.symbol, side: fromPos.side, size: fromPos.size, portion_pct: 100 },
-          open_spec: {
-            symbol: sp.symbol || toSym,
-            side: toSide,
-            size,
-            order_type: "mkt",
-            leverage: lev,
-            stop_loss: plan.stop || null,
-            take_profit: plan.target || null,
-          },
+    const plan = (an.plans || {})[toSide] || an.recommended_plan || {};
+    const mgn = plan.margin_eur || fromPos.margin_used_eur || 50;
+    const lev = plan.leverage || fromPos.leverage || 3;
+    const size = plan.qty || (livePx > 0 ? Number(((mgn * lev * eurusd) / livePx).toFixed(4)) : 0);
+    await pstate.callbacks.onQuickExecute?.(
+      "/api/trade/swap",
+      {
+        venue: "derivatives",
+        close_spec: { symbol: fromPos.symbol, side: fromPos.side, size: fromPos.size, portion_pct: 100 },
+        open_spec: {
+          symbol: sp.symbol || toSym,
+          side: toSide,
+          size,
+          order_type: "mkt",
+          leverage: lev,
+          stop_loss: plan.stop || null,
+          take_profit: plan.target || null,
         },
-        { label: `Swap ${fromPos.display} → ${sp.display || toSym}`, onSuccess: () => refreshOrderLog() }
-      );
-    } else {
-      const eur = fromPos.value_eur || an.spot_plan?.alloc_eur || 150;
-      const vol = livePx > 0 ? Number(((eur * eurusd) / livePx).toFixed(6)) : 0;
-      await pstate.callbacks.onQuickExecute?.(
-        "/api/trade/swap",
-        {
-          venue: "spot",
-          close_spec: { pair: fromPos.pair, asset_class: fromPos.asset_type === "xstock" ? "tokenized_asset" : null, volume: fromPos.available_qty || fromPos.qty },
-          open_spec: { pair: sp.pair || `${toSym}/USD`, asset_class: sp.asset_class, order_type: "market", volume: vol, eurusd },
-        },
-        { label: `Swap ${fromPos.display} → ${sp.display || toSym}`, onSuccess: () => refreshOrderLog() }
-      );
-    }
+      },
+      { label: `Swap ${fromPos.display} → ${sp.display || toSym}`, onSuccess: () => refreshOrderLog() }
+    );
   } catch (err) {
     pstate.keyErr = err.message;
     renderPortfolio();
   }
 }
 
-async function cancelKrakenOrder(venue, orderId, symbol) {
+async function cancelKrakenOrder(orderId, symbol) {
   await pstate.callbacks.onQuickExecute?.(
     "/api/trade/cancel",
-    { venue, order_id: orderId, symbol },
-    { label: `Cancel ${venue} order`, onSuccess: () => refreshOrderLog() }
+    { venue: "derivatives", order_id: orderId, symbol },
+    { label: "Cancel order", onSuccess: () => refreshOrderLog() }
   );
 }
 
 function bindHeroEvents(root) {
-  $$("[data-pfmode]", root).forEach((b) =>
-    b.addEventListener("click", () => {
-      pstate.viewMode = b.dataset.pfmode;
-      api("/api/settings", { method: "POST", body: JSON.stringify({ portfolio_view_mode: pstate.viewMode }) }).catch(() => {});
-      renderPortfolio();
-    })
-  );
   $("#pfSyncBtn", root)?.addEventListener("click", syncPortfolioNow);
   $("#pfAnalyzeBtn", root)?.addEventListener("click", startPortfolioAnalysis);
   $("#pfSyncCapBtn", root)?.addEventListener("click", syncCapitalToSettings);
@@ -1651,46 +1134,30 @@ function bindHeroEvents(root) {
     )
   );
   $$("[data-pf-open-sym]", root).forEach((el) =>
-    el.addEventListener("click", () => {
-      if (el.dataset.pfOpenVenue === "derivatives") openDerivModal(el.dataset.pfOpenSym, "protect");
-      else openSpotModal(el.dataset.pfOpenSym, "protect");
-    })
+    el.addEventListener("click", () => openDerivModal(el.dataset.pfOpenSym, "protect"))
   );
   $$("[data-pf-qswap]", root).forEach((el) =>
     el.addEventListener("click", () => {
       const sw = (pstate._auditSwaps || [])[Number(el.dataset.pfQswap)];
       if (!sw) return;
-      const rep = sw.replacement;
-      const toSym = rep.mode === "perps" ? rep.symbol : (rep.xstock || rep.underlying || rep.symbol);
-      executeSwapAction(sw.venue, sw.current_symbol, toSym, rep.side || "long", false);
+      executeSwapAction(sw.current_symbol, sw.replacement.symbol, sw.replacement.side || "long", false);
     })
   );
   $$("[data-pf-mswap]", root).forEach((el) =>
     el.addEventListener("click", () => {
       const sw = (pstate._auditSwaps || [])[Number(el.dataset.pfMswap)];
       if (!sw) return;
-      const rep = sw.replacement;
-      const toSym = rep.mode === "perps" ? rep.symbol : (rep.xstock || rep.underlying || rep.symbol);
-      executeSwapAction(sw.venue, sw.current_symbol, toSym, rep.side || "long", true);
+      executeSwapAction(sw.current_symbol, sw.replacement.symbol, sw.replacement.side || "long", true);
     })
   );
-  $$("[data-pf-qidle]", root).forEach((el) =>
-    el.addEventListener("click", () => handleIdleAction(Number(el.dataset.pfQidle), "buy"))
-  );
-  $$("[data-pf-sidle]", root).forEach((el) =>
-    el.addEventListener("click", () => handleIdleAction(Number(el.dataset.pfSidle), "tranches"))
-  );
-  $$("[data-pf-midle]", root).forEach((el) =>
-    el.addEventListener("click", () => handleIdleAction(Number(el.dataset.pfMidle), "modal"))
-  );
   $$("[data-pfjump-sym]", root).forEach((el) =>
-    el.addEventListener("click", () => jumpToPortfolioPosition(el.dataset.pfjumpSym, el.dataset.pfjumpVenue))
+    el.addEventListener("click", () => jumpToPortfolioPosition(el.dataset.pfjumpSym))
   );
   $$("[data-inspect-crash]", root).forEach((el) =>
-    el.addEventListener("click", () => pstate.callbacks.onInspectInCrash?.(el.dataset.inspectCrash, el.dataset.inspectMode || "spot"))
+    el.addEventListener("click", () => pstate.callbacks.onInspectInCrash?.(el.dataset.inspectCrash))
   );
   $$("[data-run-crash]", root).forEach((el) =>
-    el.addEventListener("click", () => pstate.callbacks.onRunCrashScan?.(el.dataset.runCrash))
+    el.addEventListener("click", () => pstate.callbacks.onRunCrashScan?.())
   );
 }
 
@@ -1702,7 +1169,7 @@ export async function initPortfolio(callbacks = {}) {
   connectPortfolioSSE();
   await loadPortfolioStatus();
   await loadPortfolio();
-  if (pstate.status?.credentials?.any_configured) {
+  if (pstate.status?.credentials?.futures_configured) {
     const age = pstate.data?.combined?.synced_at ? Date.now() / 1000 - pstate.data.combined.synced_at : 9e9;
     if (!pstate.data?.connected || age > 300) {
       await syncPortfolioNow();
@@ -1720,14 +1187,12 @@ export function onPortfolioViewShown() {
 
 export function onPortfolioSettingsUpdated(settings) {
   if (!settings) return;
-  if (settings.portfolio_view_mode) pstate.viewMode = settings.portfolio_view_mode;
-  if (settings.portfolio_hide_dust != null) pstate.spotFilter.hideDust = Boolean(settings.portfolio_hide_dust);
   renderPortfolio();
 }
 
 export async function onCrashScanCompleted() {
   if (!pstate.inited) return;
-  if (pstate.status?.credentials?.any_configured) {
+  if (pstate.status?.credentials?.futures_configured) {
     await syncPortfolioNow();
   }
 }
@@ -1743,24 +1208,12 @@ export function getPortfolioState() {
   return pstate.data;
 }
 
-export function jumpToPortfolioPosition(symbol, venue) {
+export function jumpToPortfolioPosition(symbol) {
   const symU = String(symbol || "").toUpperCase();
-  if (venue === "derivatives") {
-    pstate.viewMode = "all";
-    pstate.derivFilter = { kind: "all", q: "" };
-    pstate.derivOpen.add(symU);
-    renderPortfolio();
-    requestAnimationFrame(() =>
-      document.querySelector(`#pfDerivRows tr.row[data-dsym="${symU}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" })
-    );
-  } else {
-    pstate.viewMode = "all";
-    pstate.spotFilter.kind = "all";
-    pstate.spotFilter.q = "";
-    pstate.spotOpen.add(symU);
-    renderPortfolio();
-    requestAnimationFrame(() =>
-      document.querySelector(`#pfSpotRows tr.row[data-sasset="${symU}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" })
-    );
-  }
+  pstate.derivFilter = { kind: "all", q: "" };
+  pstate.derivOpen.add(symU);
+  renderPortfolio();
+  requestAnimationFrame(() =>
+    document.querySelector(`#pfDerivRows tr.row[data-dsym="${symU}"]`)?.scrollIntoView({ behavior: "smooth", block: "start" })
+  );
 }

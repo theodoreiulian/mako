@@ -1,4 +1,4 @@
-"""Unit & integration tests for the Kraken Pro Read-Only Portfolio Manager & full app integration."""
+"""Unit & integration tests for the Kraken Futures Portfolio Manager & full app integration."""
 
 from __future__ import annotations
 
@@ -8,15 +8,11 @@ import hmac
 import inspect
 import os
 import stat
-import time
-from urllib.parse import urlencode
 
 import pytest
 from fastapi.testclient import TestClient
 
 from remora import config, storage
-from remora.config import Settings
-from remora.crash import macro as crash_macro
 from remora.portfolio import health as pf_health
 from remora.server import app
 from remora.sources import kraken as kraken_fut
@@ -25,17 +21,9 @@ from remora.sources import kraken_account as ka
 
 # ---------------- 1. Signing & Read-Only Safety ----------------
 
-def test_kraken_spot_and_futures_signatures():
+def test_kraken_futures_signature():
     secret_bytes = b"super-secret-kraken-key-material-32b"
     b64_secret = base64.b64encode(secret_bytes).decode("ascii")
-
-    # Spot API-Sign test vector
-    data = {"nonce": "1700000000000", "asset": "ZEUR"}
-    sig, postdata = ka.sign_spot("/0/private/BalanceEx", data, b64_secret)
-    assert postdata == urlencode(data)
-    expected_sha = hashlib.sha256(("1700000000000" + postdata).encode("utf-8")).digest()
-    expected_mac = hmac.new(secret_bytes, b"/0/private/BalanceEx" + expected_sha, hashlib.sha512).digest()
-    assert sig == base64.b64encode(expected_mac).decode("ascii")
 
     # Futures Authent test vector: strips /derivatives prefix identically
     sig1 = ka.sign_futures("/derivatives/api/v3/accounts", None, "1700000000123", b64_secret)
@@ -47,8 +35,6 @@ def test_kraken_spot_and_futures_signatures():
 
     # Invalid base64 secret raises KrakenAuthError
     with pytest.raises(ka.KrakenAuthError):
-        ka.sign_spot("/0/private/BalanceEx", data, "not-valid-base64!!!")
-    with pytest.raises(ka.KrakenAuthError):
         ka.sign_futures("/derivatives/api/v3/accounts", None, "123", "not-valid-base64!!!")
 
 
@@ -56,96 +42,9 @@ def test_kraken_account_module_is_strictly_read_only():
     src = inspect.getsource(ka)
     for forbidden in ("/0/private/AddOrder", "/0/private/CancelOrder", "/0/private/Withdraw", "sendorder", "cancelorder", "editorder"):
         assert forbidden.lower() not in src.lower()
+    # Kraken Spot is gone entirely.
+    assert not hasattr(ka, "KrakenSpotReadClient") and not hasattr(ka, "fetch_spot_portfolio")
 
-
-# ---------------- 2. Spot Normalization, Merging & Cost Basis ----------------
-
-def test_spot_normalization_preserves_dot_tickers_and_merges_staking():
-    xstocks = {"BRK.Bx": {"base": "BRK.Bx", "underlying": "BRK.B"}, "NVDAx": {"base": "NVDAx", "underlying": "NVDA"}}
-    assets_meta = {"XXBT": {"altname": "XBT"}, "ZEUR": {"altname": "EUR"}, "ETH2": {"altname": "ETH2"}}
-
-    n_brk = ka.normalize_spot_asset("BRK.Bx.T", assets_meta, xstocks)
-    assert n_brk["canonical"] == "BRK.Bx"
-    assert n_brk["underlying"] == "BRK.B"
-    assert n_brk["asset_type"] == "xstock"
-
-    n_nvda = ka.normalize_spot_asset("NVDAx.T", assets_meta, xstocks)
-    assert n_nvda["underlying"] == "NVDA"
-    assert n_nvda["xstock"] == "NVDAx"
-    assert n_nvda["asset_type"] == "xstock"
-
-    n_btc = ka.normalize_spot_asset("XXBT", assets_meta, xstocks)
-    assert n_btc["canonical"] == "BTC"
-    assert n_btc["asset_type"] == "crypto"
-
-    n_sol_s = ka.normalize_spot_asset("SOL.S", assets_meta, xstocks)
-    assert n_sol_s["canonical"] == "SOL"
-    assert n_sol_s["is_staked"] is True
-
-    n_eth2 = ka.normalize_spot_asset("ETH2.S", assets_meta, xstocks)
-    assert n_eth2["canonical"] == "ETH"
-    assert n_eth2["is_staked"] is True
-
-    n_eur = ka.normalize_spot_asset("ZEUR", assets_meta, xstocks)
-    assert n_eur["canonical"] == "EUR" and n_eur["asset_type"] == "fiat"
-
-
-def test_spot_portfolio_payload_valuation_and_cost_basis():
-    now = time.time()
-    assets_meta = {"XXBT": {"altname": "XBT"}, "ZEUR": {"altname": "EUR"}, "NVDAx.T": {"aclass": "tokenized_asset"}}
-    pairs_meta = {
-        "XXBTZUSD": {"base": "XXBT", "quote": "ZUSD", "altname": "XBTUSD", "wsname": "XBT/USD"},
-        "NVDAxUSD": {"base": "NVDAx", "quote": "USD", "altname": "NVDAxUSD", "wsname": "NVDAx/USD"},
-    }
-    raw_balances = {
-        "XXBT": {"balance": "0.10", "hold_trade": "0.0"},
-        "XXBT.S": {"balance": "0.05", "hold_trade": "0.0"},
-        "NVDAx.T": {"balance": "4.0", "hold_trade": "0.0"},
-        "ZEUR": {"balance": "500.0", "hold_trade": "0.0"},
-        "DUST": {"balance": "0.01", "hold_trade": "0.0"},
-    }
-    spot_tickers = {
-        "XXBTZUSD": {"a": ["80100"], "b": ["79900"], "c": ["80000"], "o": "78000"},
-    }
-    xstocks_list = [
-        {"pair": "NVDAx/USD", "altname": "NVDAxUSD", "base": "NVDAx", "underlying": "NVDA", "tradability": "online_24_7", "kraken_mid": 130.0, "kraken_spread_pct": 0.1},
-    ]
-    trades_history = {
-        "T1": {"pair": "XXBTZUSD", "time": now - 86400 * 10, "type": "buy", "cost": "10500", "fee": "20", "vol": "0.15", "margin": "0"},
-    }
-    ledgers = {
-        "L1": {"refid": "CONV1", "time": now - 86400 * 5, "type": "spend", "asset": "ZEUR", "amount": "-400", "fee": "0"},
-        "L2": {"refid": "CONV1", "time": now - 86400 * 5, "type": "receive", "asset": "NVDAx.T", "amount": "4.0", "fee": "0"},
-    }
-    pf = ka.build_spot_portfolio_payload(
-        raw_balances=raw_balances,
-        trade_balance={},
-        open_orders={},
-        open_margin_positions={},
-        trades_history=trades_history,
-        ledgers=ledgers,
-        assets_meta=assets_meta,
-        pairs_meta=pairs_meta,
-        spot_tickers=spot_tickers,
-        xstocks_list=xstocks_list,
-        convert_catalog={},
-        eurusd=1.08,
-    )
-    assert pf["connected"] is True
-    by_asset = {p["asset"]: p for p in pf["positions"]}
-    assert by_asset["BTC"]["qty"] == pytest.approx(0.15)
-    assert by_asset["BTC"]["spot_qty"] == pytest.approx(0.10)
-    assert by_asset["BTC"]["staked_qty"] == pytest.approx(0.05)
-    assert by_asset["BTC"]["avg_entry_usd"] == pytest.approx(10520.0 / 0.15, rel=1e-3)
-    assert by_asset["BTC"]["unrealized_pnl_usd"] == pytest.approx((80000.0 - 10520.0 / 0.15) * 0.15, abs=1.0)
-
-    # Convert ledger cost basis for NVDAx: 400 EUR * 1.08 = $432 for 4 shares -> $108/sh
-    assert by_asset["NVDAx"]["avg_entry_usd"] == pytest.approx(108.0, rel=1e-3)
-    assert by_asset["NVDAx"]["unrealized_pnl_usd"] == pytest.approx((130.0 - 108.0) * 4.0, abs=0.5)
-    assert pf["summary"]["dust_count"] == 1
-
-
-# ---------------- 3. Derivatives Parsing & Stop/TP Matching ----------------
 
 def test_derivatives_portfolio_payload_linear_inverse_and_stops():
     insts = [
@@ -206,71 +105,10 @@ def test_derivatives_portfolio_payload_linear_inverse_and_stops():
 
 # ---------------- 4. Health Scoring & Crash Dips Replacements ----------------
 
-def test_spot_and_deriv_health_scoring_and_replacements():
-    macro = {"diagnosis": {"cash_reserve_pct": 0.25}, "vix": {"close": 35.0}}
+def test_deriv_health_scoring_and_replacements():
+    macro = {"vix": {"close": 35.0}}
 
-    # 1. Spot healthy Strong Buy compounder -> HOLD & ADD
-    msft_pos = {"asset": "MSFTx", "display": "MSFT", "underlying": "MSFT", "asset_type": "xstock", "weight_pct": 14.0, "value_eur": 300.0, "unrealized_pnl_pct": -6.0}
-    msft_an = {
-        "underlying": "MSFT", "xstock": "MSFTx", "name": "Microsoft", "score": 82.0, "tier": "strong_buy", "archetype": "Quality Hyperscaler",
-        "pillars": {"dislocation": 78, "quality": 88, "valuation": 80, "technical": 75, "safety": 90, "execution": 85},
-        "tech": {"rsi14": 29.0, "dd_52w": -18.0, "vs_sma200": -4.0},
-        "valuation_metrics": {"upside_mean_pct": 32.0},
-        "dip_backtest": {"win_20d": 0.68, "med_20d_pct": 5.5},
-        "catalysts": {"has_structural_impairment": False, "red_flags": [], "bull_cues": []},
-        "spot_plan": {"target": 460.0, "invalidation": 330.0, "upside_pct": 25.0, "ev_pct": 6.5, "tranches": [{"price": 380}, {"price": 365}, {"price": 348}]},
-        "summary": {"sector": "Technology"},
-        "inst": {"tradability": "online_24_7"},
-        "narrative": {"bull_points": ["Net cash fortress"], "bear_points": []},
-    }
-    h_msft = pf_health.evaluate_spot_position(msft_pos, msft_an, macro, {"cash_pct": 25.0, "sector_weights": {"Technology": 25.0}})
-    assert h_msft["health_status"] == "healthy"
-    assert h_msft["action"] == "hold_add"
-
-    # 2. Spot structurally impaired NVDAx -> CLOSE / ROTATE
-    nvda_pos = {"asset": "NVDAx", "display": "NVDA", "underlying": "NVDA", "asset_type": "xstock", "weight_pct": 18.0, "value_eur": 400.0, "unrealized_pnl_pct": -28.0}
-    nvda_an = {
-        "underlying": "NVDA", "xstock": "NVDAx", "name": "Nvidia", "score": 34.0, "tier": "avoid", "tier_reason": "Active SEC probe + CEO exit",
-        "pillars": {"dislocation": 70, "quality": 60, "valuation": 50, "technical": 35, "safety": 18, "execution": 85},
-        "tech": {"rsi14": 28.0, "dd_52w": -47.0, "vs_sma200": -32.0},
-        "valuation_metrics": {"upside_mean_pct": 12.0},
-        "catalysts": {"has_structural_impairment": True, "red_flags": [{"label": "SEC Probe", "detail": "Enforcement inquiry"}], "bull_cues": []},
-        "summary": {"sector": "Technology"},
-        "inst": {"tradability": "online_24_7"},
-        "narrative": {"bull_points": [], "bear_points": ["Governance risk"]},
-    }
-    h_nvda = pf_health.evaluate_spot_position(nvda_pos, nvda_an, macro, {"cash_pct": 25.0, "sector_weights": {"Technology": 30.0}})
-    assert h_nvda["health_status"] in ("critical", "at_risk")
-    assert h_nvda["action"] == "close"
-    assert h_nvda["needs_replacement"] is True
-
-    # Spot replacements exclude held MSFT & not_on_kraken INTU, recommend TSM & LLY
-    spot_scan_results = [
-        msft_an,
-        {
-            "underlying": "TSM", "xstock": "TSMx", "name": "TSMC", "score": 84.0, "tier": "strong_buy", "archetype": "Semi Bottleneck",
-            "tech": {"price": 175.0}, "summary": {"sector": "Technology"}, "inst": {"tradability": "online_24_7"},
-            "valuation_metrics": {"upside_mean_pct": 28.0}, "dip_backtest": {"win_20d": 0.65},
-            "spot_plan": {"upside_pct": 24.0, "ev_pct": 7.1}, "catalysts": {"has_structural_impairment": False},
-        },
-        {
-            "underlying": "INTU", "xstock": "INTUx", "name": "Intuit", "score": 86.0, "tier": "strong_buy", "archetype": "Software",
-            "tech": {"price": 600.0}, "summary": {"sector": "Technology"}, "inst": {"tradability": "not_on_kraken"},
-            "spot_plan": {"upside_pct": 20.0, "ev_pct": 5.0}, "catalysts": {"has_structural_impairment": False},
-        },
-        {
-            "underlying": "LLY", "xstock": "LLYx", "name": "Eli Lilly", "score": 76.0, "tier": "strong_buy", "archetype": "Quality Compounder",
-            "tech": {"price": 800.0}, "summary": {"sector": "Health Care"}, "inst": {"tradability": "spot_market_hours"},
-            "spot_plan": {"upside_pct": 18.0, "ev_pct": 4.8}, "catalysts": {"has_structural_impairment": False},
-        },
-    ]
-    nvda_pos["analysis"] = nvda_an
-    reps = pf_health.find_spot_replacements(nvda_pos, {"MSFT", "NVDA"}, spot_scan_results, [], {"Technology": 30.0})
-    rep_u = [r["underlying"] for r in reps]
-    assert "TSM" in rep_u and "LLY" in rep_u
-    assert "MSFT" not in rep_u and "INTU" not in rep_u
-
-    # 3. Derivatives LONG without stop-loss -> SET STOP
+    # 1. LONG without stop-loss -> SET STOP
     sol_pos = {"symbol": "PF_SOLUSD", "display": "SOL", "side": "long", "mark_price": 140.0, "entry_price": 138.0, "leverage": 3.0, "roe_pct": 4.0, "has_stop_loss": False, "dist_to_liq_pct": 28.0, "funding_8h_pct": -0.02, "est_daily_funding_eur": 0.5, "notional_eur": 300.0}
     sol_an = {
         "symbol": "PF_SOLUSD", "score": 76.0, "tier": "strong_trade", "recommended_side": "long", "best_side": "long", "group": "Crypto L1 / L2",
@@ -284,7 +122,7 @@ def test_spot_and_deriv_health_scoring_and_replacements():
     assert h_sol["action"] == "set_stop"
     assert h_sol["recommended_stop"] == 128.0
 
-    # 4. Derivatives LONG opposing Crash Dips high-conviction SHORT -> CLOSE + flip_opportunity
+    # 2. LONG opposing a high-conviction scan SHORT -> CLOSE + flip_opportunity
     weak_pos = {"symbol": "PF_WEAKUSD", "display": "WEAK", "side": "long", "mark_price": 10.0, "entry_price": 10.5, "leverage": 5.0, "roe_pct": -22.0, "has_stop_loss": True, "stop_loss_price": 9.0, "dist_to_stop_pct": 10.0, "dist_to_liq_pct": 14.0, "funding_8h_pct": 0.05, "est_daily_funding_eur": -1.2, "notional_eur": 500.0}
     weak_an = {
         "symbol": "PF_WEAKUSD", "score": 74.0, "tier": "strong_trade", "recommended_side": "short", "best_side": "short", "group": "Other Crypto",
@@ -315,6 +153,17 @@ def test_spot_and_deriv_health_scoring_and_replacements():
     assert [r["symbol"] for r in d_reps] == ["PF_ETHUSD"]
     assert d_reps[0]["match_type"] == "Portfolio Hedge"
 
+    # Account summary is perps-only
+    sol_pos["health"] = h_sol
+    weak_pos["health"] = h_weak
+    weak_pos["replacements"] = d_reps
+    audit = pf_health.summarize_portfolio_health(
+        {"connected": True, "positions": [sol_pos, weak_pos], "account": {"margin_utilization_pct": 30.0}}, macro, perp_scan_results
+    )
+    assert audit["action_counts"]["missing_stops"] == 1
+    assert [sw["current_symbol"] for sw in audit["top_swaps"]] == ["PF_WEAKUSD"]
+    assert "idle_cash_ideas" not in audit and "spot_health_score" not in audit
+
 
 # ---------------- 5. Credentials, Storage & Server Integration ----------------
 
@@ -322,34 +171,36 @@ def test_credentials_storage_and_api_endpoints(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "KRAKEN_KEYS_PATH", tmp_path / "kraken_keys.json")
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test_pf.db")
-    monkeypatch.delenv("KRAKEN_SPOT_API_KEY", raising=False)
-    monkeypatch.delenv("KRAKEN_SPOT_API_SECRET", raising=False)
     monkeypatch.delenv("KRAKEN_FUTURES_API_KEY", raising=False)
     monkeypatch.delenv("KRAKEN_FUTURES_API_SECRET", raising=False)
     storage.init()
 
+    # A key file from an older version that still holds Spot keys
+    (tmp_path / "kraken_keys.json").write_text('{"spot_key": "OLDSPOTKEY123", "spot_secret": "b2xk"}')
+
     # Save local credentials and verify masking + file permissions
     st = config.save_kraken_credentials(
-        spot_key="ABCDEFGHIJKLMNOPQRST",
-        spot_secret=base64.b64encode(b"spot-secret").decode("ascii"),
+        futures_key="ABCDEFGHIJKLMNOPQRST",
+        futures_secret=base64.b64encode(b"fut-secret").decode("ascii"),
     )
-    assert st["spot_configured"] is True
-    assert st["futures_configured"] is False
-    assert st["spot_key_hint"] == "ABCD…QRST"
-    assert "spot-secret" not in str(st)
+    assert st["futures_configured"] is True
+    assert st["futures_key_hint"] == "ABCD…QRST"
+    assert "fut-secret" not in str(st)
     mode = stat.S_IMODE(os.stat(tmp_path / "kraken_keys.json").st_mode)
     assert mode == 0o600
+    assert "spot" not in (tmp_path / "kraken_keys.json").read_text()
 
-    cleared = config.clear_kraken_credentials("all")
-    assert cleared["any_configured"] is False
+    cleared = config.clear_kraken_credentials()
+    assert cleared["futures_configured"] is False
+    assert not (tmp_path / "kraken_keys.json").exists()
 
     # SQLite snapshot round-trip
-    sid = storage.save_portfolio_snapshot("deep", {"total_value_eur": 1234.5, "analyzed_at": 100.0}, {"connected": True, "combined": {"total_value_eur": 1234.5}})
+    sid = storage.save_portfolio_snapshot("deep", {"total_value_eur": 1234.5, "analyzed_at": 100.0}, {"connected": True, "combined": {"total_value_eur": 1234.5}, "derivatives": {"connected": True}})
     assert sid > 0
     latest = storage.get_latest_portfolio_snapshot()
     assert latest is not None and latest["summary"]["total_value_eur"] == 1234.5
 
-    # FastAPI endpoints & HTML default tab + Suggested Spot Dip Basket removal
+    # FastAPI endpoints & HTML default tab
     client = TestClient(app)
     r_home = client.get("/")
     assert r_home.status_code == 200
@@ -364,8 +215,6 @@ def test_credentials_storage_and_api_endpoints(tmp_path, monkeypatch):
 
     r_crjs = client.get("/static/crash.js")
     assert r_crjs.status_code == 200
-    assert "Suggested Spot Dip Basket" not in r_crjs.text
-    assert "Suggested Spot Basket" not in r_crjs.text
 
     r_pf_status = client.get("/api/portfolio/status")
     assert r_pf_status.status_code == 200
@@ -376,14 +225,23 @@ def test_credentials_storage_and_api_endpoints(tmp_path, monkeypatch):
     assert r_pf.status_code == 200
     assert r_pf.json()["connected"] is True
 
+    # A snapshot saved by a version that still synced Kraken Spot is not served
+    storage.save_portfolio_snapshot("sync", {"total_value_eur": 9999.0}, {"connected": True, "combined": {"total_value_eur": 9999.0}, "spot": {"connected": True}})
+    r_old = client.get("/api/portfolio").json()
+    assert r_old["connected"] is False and "spot" not in r_old
+
+    # Spot credentials are no longer accepted
+    assert client.post("/api/portfolio/credentials", json={"spot_key": "A", "spot_secret": "B"}).status_code == 400
+
     # Delete endpoint & unconfigured analyze check
+    assert client.delete("/api/portfolio/credentials").status_code == 200
     assert client.delete("/api/portfolio/credentials/all").status_code == 200
     r_an = client.post("/api/portfolio/analyze")
     assert r_an.status_code == 400
 
 
-def test_crash_dips_and_portfolio_manager_coherence():
-    macro = {"diagnosis": {"severity_score": 55, "cash_reserve_pct": 0.25}, "vix": {"close": 29.0}}
+def test_perps_scan_and_portfolio_manager_coherence():
+    macro = {"diagnosis": {"severity_score": 55}, "vix": {"close": 29.0}}
 
     # 1. Faithfully executed Crash Dips #1 counter-trend relief-fade SHORT (2x + SL + wide liq)
     #    must be evaluated as HEALTHY / HOLD despite counter-trend 4h bounce technicals.
@@ -459,17 +317,3 @@ def test_crash_dips_and_portfolio_manager_coherence():
     assert h_ace["action"] in ("close", "close_rotate")
     assert h_ace["health_score"] <= 54.0
     assert h_ace["health_status"] in ("at_risk", "critical")
-
-    # 4. Oversold Spot Strong Buy (-32% vs 200-SMA) stays Healthy / HOLD & ADD rather than double-penalized.
-    dip_spot_pos = {"asset": "CRM", "display": "CRMx", "asset_type": "xstock", "weight_pct": 14.0, "unrealized_pnl_pct": -8.0}
-    dip_spot_an = {
-        "score": 78.0, "tier": "strong_buy", "pillars": {"safety": 82.0, "technical": 58.0},
-        "tech": {"rsi14": 31.0, "dd_52w": -36.0, "vs_sma200": -32.0}, "dip_backtest": {"win_20d": 0.64, "med_20d_pct": 7.5},
-        "valuation_metrics": {"upside_mean_pct": 30.0}, "catalysts": {"has_structural_impairment": False, "red_flags": [], "bull_cues": []},
-        "inst": {"is_leveraged": False}, "summary": {"sector": "Technology"}, "spot_plan": {"target": 260.0, "invalidation": 170.0, "tranches": [{"price": 200.0}, {"price": 190.0}, {"price": 180.0}]},
-    }
-    h_dip = pf_health.evaluate_spot_position(dip_spot_pos, dip_spot_an, macro, {"cash_pct": 25.0, "sector_weights": {"Technology": 20.0}})
-    assert h_dip["health_status"] == "healthy"
-    assert h_dip["health_score"] >= 74.0
-    assert h_dip["action"] == "hold_add"
-    assert h_dip["thesis_score"] == 78.0

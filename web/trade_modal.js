@@ -74,7 +74,7 @@ export async function quickExecute(endpoint, body, { label = "Executing order", 
     return res;
   } catch (err) {
     const sub = err.permissionError
-      ? "Kraken key is read-only: enable 'Create & Modify Orders' (Spot) or 'General API = Full Access' (Futures) — keep Withdrawals OFF — or turn on Dry-Run mode in Settings."
+      ? "Kraken Futures key is read-only: set 'General API = Full Access' — keep Withdrawals OFF — or turn on Dry-Run mode in Settings."
       : "";
     showToast(`${label} failed: ${err.message}`, "err", sub);
     throw err;
@@ -537,7 +537,7 @@ export async function openTradeModal(spec) {
   const host = $("#tradeModalHost");
   if (!host) return;
 
-  const venue = (spec.venue || "derivatives").toLowerCase();
+  const venue = "derivatives"; // Kraken Futures is the only venue
   const symbol = String(spec.symbol || "").toUpperCase();
   const defaults = spec.defaults || {};
 
@@ -564,8 +564,7 @@ export async function openTradeModal(spec) {
 
   let ctx;
   try {
-    const defTf = venue === "derivatives" ? "4h" : "1d";
-    ctx = await apiJson(`/api/trade/context/${encodeURIComponent(venue)}/${encodeURIComponent(symbol)}?tf=${defTf}&bars=360`);
+    ctx = await apiJson(`/api/trade/context/${venue}/${encodeURIComponent(symbol)}?tf=4h&bars=360`);
   } catch (err) {
     $(".tm-modal", host).innerHTML = `<div class="tm-head"><b>${esc(symbol)}</b><button type="button" class="ghost" id="tmCloseBtn">${icon("close")}</button></div><div class="wb-err" style="margin:16px">${esc(err.message)}</div>`;
     bindClose();
@@ -582,7 +581,7 @@ export async function openTradeModal(spec) {
   const tick = Number(sp.tick_size || (livePx >= 10 ? 0.01 : 0.0001));
 
   const mstate = {
-    mode: spec.mode || (pos ? "protect" : venue === "derivatives" ? "open_perp" : "open_spot"),
+    mode: spec.mode || (pos ? "protect" : "open_perp"),
     side: (spec.side || pos?.side || (an.recommended_side && an.recommended_side !== "none" ? an.recommended_side : an.best_side) || "long").toLowerCase(),
     tf: ctx.tf,
     dryRun: Boolean(ctx.dry_run),
@@ -594,16 +593,11 @@ export async function openTradeModal(spec) {
     portionPct: defaults.portion_pct ?? 100,
     triggerSignal: "mark",
     replaceExisting: true,
-    slSplitPct: 100,
-    tpSplitPct: 100,
     // Open / Close fields
     orderType: "mkt",
     limitPrice: livePx ? snapTick(livePx, tick) : 0,
     marginEur: defaults.margin_eur || defaults.swap_from?.margin_used_eur || an.recommended_plan?.margin_eur || 50,
     leverage: defaults.leverage || pos?.leverage || an.recommended_plan?.leverage || 3,
-    spotEur: defaults.spot_eur || defaults.swap_from?.value_eur || an.spot_plan?.alloc_eur || 150,
-    spotMode: defaults.tranches ? "tranches" : "single",
-    tranches: defaults.tranches ? JSON.parse(JSON.stringify(defaults.tranches)) : null,
     flipOnClose: Boolean(defaults.flip),
     submitting: false,
     execMsg: null,
@@ -615,55 +609,40 @@ export async function openTradeModal(spec) {
   const sgn = mstate.side === "short" ? -1 : 1;
   const sidePlan = (an.plans || {})[mstate.side] || an.recommended_plan;
   const h = pos?.health || {};
-  const suggestedSl = defaults.stop_loss ?? pos?.stop_loss_price ?? h.recommended_stop ?? sidePlan?.stop ?? an.spot_plan?.invalidation ?? (livePx ? snapTick(livePx * (1 - sgn * 0.05), tick) : null);
-  const suggestedTp = defaults.take_profit ?? pos?.take_profit_price ?? h.recommended_target ?? sidePlan?.target ?? an.spot_plan?.target ?? (livePx ? snapTick(livePx * (1 + sgn * 0.12), tick) : null);
+  const suggestedSl = defaults.stop_loss ?? pos?.stop_loss_price ?? h.recommended_stop ?? sidePlan?.stop ?? (livePx ? snapTick(livePx * (1 - sgn * 0.05), tick) : null);
+  const suggestedTp = defaults.take_profit ?? pos?.take_profit_price ?? h.recommended_target ?? sidePlan?.target ?? (livePx ? snapTick(livePx * (1 + sgn * 0.12), tick) : null);
 
   mstate.slPrice = suggestedSl ? snapTick(Number(suggestedSl), tick) : null;
   mstate.tpPrice = suggestedTp ? snapTick(Number(suggestedTp), tick) : null;
   if (defaults.stop_loss === null) mstate.useSl = false;
   if (defaults.take_profit === null) mstate.useTp = false;
-  if (venue === "spot" && mstate.mode === "protect" && mstate.useSl && mstate.useTp) {
-    mstate.slSplitPct = 50;
-    mstate.tpSplitPct = 50;
-  }
-  if (!mstate.tranches && venue === "spot" && an.spot_plan?.tranches) {
-    mstate.tranches = JSON.parse(JSON.stringify(an.spot_plan.tranches));
-  }
 
   function currentQty() {
     if (mstate.mode === "protect" || mstate.mode === "close_reduce") {
-      return Number(pos?.size || pos?.available_qty || pos?.qty || 0) * (mstate.portionPct / 100);
+      return Number(pos?.size || 0) * (mstate.portionPct / 100);
     }
-    if (venue === "derivatives") {
-      const ref = mstate.orderType === "lmt" && mstate.limitPrice > 0 ? mstate.limitPrice : livePx;
-      if (ref <= 0) return 0;
-      const notionalUsd = mstate.marginEur * mstate.leverage * eurusd;
-      return sp.is_inverse ? Math.max(1, Math.round(notionalUsd)) : Number((notionalUsd / ref).toFixed(4));
-    }
-    const ref = mstate.orderType !== "mkt" && mstate.limitPrice > 0 ? mstate.limitPrice : livePx;
-    return ref > 0 ? Number(((mstate.spotEur * eurusd) / ref).toFixed(6)) : 0;
+    const ref = mstate.orderType === "lmt" && mstate.limitPrice > 0 ? mstate.limitPrice : livePx;
+    if (ref <= 0) return 0;
+    const notionalUsd = mstate.marginEur * mstate.leverage * eurusd;
+    return sp.is_inverse ? Math.max(1, Math.round(notionalUsd)) : Number((notionalUsd / ref).toFixed(4));
   }
 
   function currentMarginUsd() {
     if (mstate.mode === "protect" || mstate.mode === "close_reduce") {
-      if (venue === "derivatives" && pos) {
-        return Number(pos.margin_used_usd || (pos.notional_usd / Math.max(1, pos.leverage || 1))) * (mstate.portionPct / 100);
-      }
-      return Number(pos?.value_usd || 0) * (mstate.portionPct / 100);
+      if (!pos) return 0;
+      return Number(pos.margin_used_usd || (pos.notional_usd / Math.max(1, pos.leverage || 1))) * (mstate.portionPct / 100);
     }
-    if (venue === "derivatives") return mstate.marginEur * eurusd;
-    return mstate.spotEur * eurusd;
+    return mstate.marginEur * eurusd;
   }
 
   function currentEntryRef() {
     if (mstate.mode === "protect" || mstate.mode === "close_reduce") {
-      return Number(pos?.entry_price || pos?.avg_entry_usd || livePx);
+      return Number(pos?.entry_price || livePx);
     }
     return mstate.orderType === "lmt" || mstate.orderType === "limit" ? (mstate.limitPrice || livePx) : livePx;
   }
 
   function currentEstLiq() {
-    if (venue !== "derivatives") return null;
     if (pos && mstate.mode === "protect") return pos.est_liquidation;
     const ent = currentEntryRef();
     const mm = Number(sp.maint_margin || 0.05);
@@ -679,11 +658,7 @@ export async function openTradeModal(spec) {
     if (ent > 0) lvls.push({ key: "entry", price: ent, color: "#6ea8fe", label: pos ? "Ent" : "Mkt", dashed: true, draggable: false });
     if (mstate.mode === "close_reduce" && mstate.orderType !== "mkt" && mstate.limitPrice > 0) {
       lvls.push({ key: "limit", price: mstate.limitPrice, color: "#60a5fa", label: "Close", dashed: false, draggable: true });
-    } else if ((mstate.mode === "open_spot" || (mstate.mode === "swap" && venue === "spot")) && mstate.spotMode === "tranches" && mstate.tranches?.length) {
-      mstate.tranches.forEach((tr, idx) => {
-        lvls.push({ key: `tr_${idx}`, price: Number(tr.price), color: "#38bdf8", label: `T${idx + 1}`, dashed: true, draggable: true });
-      });
-    } else if ((mstate.mode === "open_perp" || mstate.mode === "open_spot" || mstate.mode === "swap") && mstate.orderType !== "mkt" && mstate.limitPrice > 0) {
+    } else if ((mstate.mode === "open_perp" || mstate.mode === "swap") && mstate.orderType !== "mkt" && mstate.limitPrice > 0) {
       lvls.push({ key: "limit", price: mstate.limitPrice, color: "#60a5fa", label: "Ent", dashed: false, draggable: true });
     }
     if (mstate.mode !== "close_reduce") {
@@ -727,7 +702,7 @@ export async function openTradeModal(spec) {
       tpBox.innerHTML = tpImp
         ? `<div class="tm-imp-row">
             <div><span class="k">Capital Gain</span><b class="up tm-big">${fmtSignedEur(tpImp.pnlEntryEur)}</b> <small class="muted">${fmtSignedUsd(tpImp.pnlEntryUsd)}</small></div>
-            <div><span class="k">% Gain</span><b class="up tm-big">${fmtPct(tpImp.roePct, 1, true)}</b> <small class="muted">${venue === "derivatives" ? "ROE" : "return"}</small></div>
+            <div><span class="k">% Gain</span><b class="up tm-big">${fmtPct(tpImp.roePct, 1, true)}</b> <small class="muted">ROE</small></div>
           </div>
           <div class="mini muted">Move ${fmtPct(tpImp.distMarkPct, 2, true)} from live · Portfolio impact <b>${fmtPct(tpImp.acctPct, 2, true)}</b></div>`
         : `<div class="muted mini">Enable Take-Profit or drag the green TP line on the chart to preview capital &amp; % gains.</div>`;
@@ -744,7 +719,7 @@ export async function openTradeModal(spec) {
         const pastLiq = Boolean(liq && s * (mstate.slPrice - liq) <= 0);
         slBox.innerHTML = `<div class="tm-imp-row">
             <div><span class="k">${locked ? "Locked-In Gain" : "Capital Loss"}</span><b class="${locked ? "up" : "down"} tm-big">${fmtSignedEur(slImp.pnlEntryEur)}</b> <small class="muted">${fmtSignedUsd(slImp.pnlEntryUsd)}</small></div>
-            <div><span class="k">% Impact</span><b class="${locked ? "up" : "down"} tm-big">${fmtPct(slImp.roePct, 1, true)}</b> <small class="muted">${venue === "derivatives" ? "margin" : "position"}</small></div>
+            <div><span class="k">% Impact</span><b class="${locked ? "up" : "down"} tm-big">${fmtPct(slImp.roePct, 1, true)}</b> <small class="muted">margin</small></div>
           </div>
           <div class="mini ${pastLiq ? "down" : "muted"}">Move ${fmtPct(slImp.distMarkPct, 2, true)} from live · Portfolio impact <b>${fmtPct(slImp.acctPct, 2, true)}</b>${pastLiq ? ` · ${icon("warn")} Past est. liq (${fmtPx(liq)})!` : ""}</div>`;
       } else {
@@ -758,23 +733,23 @@ export async function openTradeModal(spec) {
       if (tpImp && slImp && tpImp.pnlMarkUsd > 0 && slImp.pnlMarkUsd < 0) {
         rrTxt = `1 : ${(tpImp.pnlMarkUsd / Math.abs(slImp.pnlMarkUsd)).toFixed(2)}`;
       }
-      rrEl.innerHTML = `<span>Size: <b>${fmtQty(qty)}</b></span><span>R:R: <b>${rrTxt}</b></span>${venue === "derivatives" ? `<span>Est. Liq: <b>${fmtPx(currentEstLiq())}</b></span>` : ""}`;
+      rrEl.innerHTML = `<span>Size: <b>${fmtQty(qty)}</b></span><span>R:R: <b>${rrTxt}</b></span><span>Est. Liq: <b>${fmtPx(currentEstLiq())}</b></span>`;
     }
 
     const closeBox = $("#tmCloseImpact");
     if (closeBox && pos) {
       const exitPx = mstate.orderType === "mkt" ? livePx : (mstate.limitPrice || livePx);
       const clImp = calcSideImpact({
-        price: exitPx, refEntry: Number(pos.entry_price || pos.avg_entry_usd || livePx), markPrice: livePx,
+        price: exitPx, refEntry: Number(pos.entry_price || livePx), markPrice: livePx,
         qty, side: mstate.side, isInverse: sp.is_inverse, marginUsedUsd: mgnUsd, accountEqUsd: acctUsd,
         eurusd, feeRate: acct.fee_rate || 0.0005, kind: "tp",
       });
-      const freedEur = venue === "derivatives" ? (mgnUsd / eurusd) : ((exitPx * qty) / eurusd);
+      const freedEur = mgnUsd / eurusd;
       closeBox.innerHTML = clImp
         ? `<div class="tm-imp-row">
             <div><span class="k">Est. Realized P&amp;L</span><b class="${clImp.pnlEntryEur >= 0 ? "up" : "down"} tm-big">${fmtSignedEur(clImp.pnlEntryEur)}</b></div>
             <div><span class="k">Return %</span><b class="${clImp.roePct >= 0 ? "up" : "down"} tm-big">${fmtPct(clImp.roePct, 1, true)}</b></div>
-            <div><span class="k">${venue === "derivatives" ? "Margin Freed" : "Cash Proceeds"}</span><b class="tm-big">${fmtEur(freedEur, 2)}</b></div>
+            <div><span class="k">Margin Freed</span><b class="tm-big">${fmtEur(freedEur, 2)}</b></div>
           </div>`
         : "";
     }
@@ -783,7 +758,7 @@ export async function openTradeModal(spec) {
   function renderModal() {
     const modeTabs = pos
       ? [["protect", "SL & TP Protection"], ["close_reduce", "Close / Reduce"], ["orders", `Open Orders (${(ctx.open_orders || []).length})`], ["intel", "Contract Intel"]]
-      : [[mstate.mode, mstate.mode === "swap" ? "Swap Execution" : venue === "derivatives" ? "Open Perpetual" : "Buy Spot"], ["intel", "Contract Intel"]];
+      : [[mstate.mode, mstate.mode === "swap" ? "Swap Execution" : "Open Perpetual"], ["intel", "Contract Intel"]];
 
     const sups = (an.crash_metrics?.support || an.tech?.support || []).slice(0, 2);
     const ress = (an.crash_metrics?.resistance || an.tech?.resistance || []).slice(0, 2);
@@ -805,8 +780,8 @@ export async function openTradeModal(spec) {
       const nar = an.narrative || {};
       const rf = (an.catalysts?.red_flags || []);
       formHtml = `<div class="wb-card">
-        <h4>Remora Crash Dips Intel · Score ${an.score ?? "–"}/100 (${esc(an.archetype || sp.asset_class)})</h4>
-        <p class="mini" style="margin:0 0 8px">${esc(nar.thesis || "No Crash Dips scan record cached for this contract yet.")}</p>
+        <h4>Perpetuals Intel · Score ${an.score ?? "–"}/100 (${esc(an.archetype || sp.asset_class)})</h4>
+        <p class="mini" style="margin:0 0 8px">${esc(nar.thesis || "No Perpetuals scan record cached for this contract yet.")}</p>
         ${rf.length ? `<div class="flags">${rf.map((r) => `<span>${icon("warn")} ${esc(r.label)}</span>`).join("")}</div>` : ""}
         <div class="tm-sr-chips">
           ${sups.map((p, i) => `<button type="button" class="mini-btn" data-snap-sl="${p}">Use S${i + 1} (${fmtPx(p)}) as SL</button>`).join("")}
@@ -829,19 +804,18 @@ export async function openTradeModal(spec) {
             </div>
             ${mstate.orderType !== "mkt" ? `<label class="cap-in"><span>Limit $</span><input type="number" id="tmLimitIn" value="${mstate.limitPrice}" step="any" /></label>` : ""}
           </div>
-          ${venue === "derivatives" && mstate.portionPct === 100 ? `<label class="mini" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer"><input type="checkbox" id="tmFlipChk" ${mstate.flipOnClose ? "checked" : ""}/> Also flip into <b>${oppSide.toUpperCase()}</b> on close</label>` : ""}
+          ${mstate.portionPct === 100 ? `<label class="mini" style="display:flex;align-items:center;gap:6px;margin-top:8px;cursor:pointer"><input type="checkbox" id="tmFlipChk" ${mstate.flipOnClose ? "checked" : ""}/> Also flip into <b>${oppSide.toUpperCase()}</b> on close</label>` : ""}
           <div id="tmCloseImpact" class="tm-impact-box" style="margin-top:10px"></div>
         </div>
         <button type="button" class="scan" id="tmSubmitBtn" style="width:100%;padding:11px;margin-top:8px">${mstate.dryRun ? "[DRY-RUN] " : ""}Close ${mstate.portionPct}% ${esc(sp.display)}</button>
       `;
     } else {
-      // protect | open_perp | open_spot | swap
-      const isOpenNew = mstate.mode === "open_perp" || mstate.mode === "open_spot" || mstate.mode === "swap";
+      // protect | open_perp | swap
+      const isOpenNew = mstate.mode === "open_perp" || mstate.mode === "swap";
       const swapFrom = defaults.swap_from;
       const openControls = isOpenNew ? `
         <div class="wb-card" style="margin-bottom:10px">
           ${mstate.mode === "swap" && swapFrom ? `<div class="wk-k-match conflict" style="margin-bottom:8px">Step 1: Close <b>${esc(swapFrom.display)}</b> → Step 2: Open <b>${esc(sp.display)}</b></div>` : ""}
-          ${venue === "derivatives" ? `
             <div class="tm-row">
               <div class="chips" id="tmSideChips">
                 <button type="button" data-side="long" class="${mstate.side === "long" ? "on" : ""}">LONG</button>
@@ -858,23 +832,6 @@ export async function openTradeModal(spec) {
               <label class="cap-in"><span>Leverage (${mstate.leverage}x)</span><input type="range" id="tmLevIn" min="1" max="${sp.max_leverage || 10}" step="0.5" value="${mstate.leverage}" style="width:90px" /></label>
               <span class="mini muted">Avail ${fmtEur(acct.available_margin_eur, 0)}</span>
             </div>
-          ` : `
-            <div class="tm-row">
-              <div class="chips" id="tmSpotModeChips">
-                <button type="button" data-sm="single" class="${mstate.spotMode === "single" ? "on" : ""}">Single Buy</button>
-                ${mstate.tranches?.length ? `<button type="button" data-sm="tranches" class="${mstate.spotMode === "tranches" ? "on" : ""}">3-Tranche DCA</button>` : ""}
-              </div>
-              <label class="cap-in"><span>Budget €</span><input type="number" id="tmSpotEurIn" value="${mstate.spotEur}" min="10" step="25" /></label>
-            </div>
-            ${mstate.spotMode === "single" ? `
-              <div class="tm-row" style="margin-top:8px">
-                <div class="chips" id="tmOpenTypeChips">
-                  <button type="button" data-ot="mkt" class="${mstate.orderType === "mkt" ? "on" : ""}">Market</button>
-                  <button type="button" data-ot="limit" class="${mstate.orderType !== "mkt" ? "on" : ""}">Limit</button>
-                </div>
-                ${mstate.orderType !== "mkt" ? `<label class="cap-in"><span>Limit $</span><input type="number" id="tmLimitIn" value="${mstate.limitPrice}" step="any" /></label>` : ""}
-              </div>` : ""}
-          `}
         </div>
       ` : "";
 
@@ -902,7 +859,6 @@ export async function openTradeModal(spec) {
           <div class="wb-card tm-card-tp">
             <div class="tk-head">
               <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="tmUseTp" ${mstate.useTp ? "checked" : ""}/> <b>Take-Profit</b></label>
-              ${venue === "spot" && mstate.mode === "protect" && mstate.useTp && mstate.useSl ? `<span class="mini muted">Split ${mstate.tpSplitPct}%</span>` : ""}
             </div>
             <div class="tm-inputs">
               <label class="cap-in"><span>Price $</span><input type="number" id="tmTpPrice" value="${mstate.tpPrice ?? ""}" step="any" ${!mstate.useTp ? "disabled" : ""} /></label>
@@ -915,7 +871,6 @@ export async function openTradeModal(spec) {
           <div class="wb-card tm-card-sl" id="tmSlCard">
             <div class="tk-head">
               <label style="display:flex;align-items:center;gap:6px;cursor:pointer"><input type="checkbox" id="tmUseSl" ${mstate.useSl ? "checked" : ""}/> <b>Stop-Loss</b></label>
-              ${venue === "spot" && mstate.mode === "protect" && mstate.useTp && mstate.useSl ? `<span class="mini muted">Split ${mstate.slSplitPct}%</span>` : ""}
             </div>
             <div class="tm-inputs">
               <label class="cap-in"><span>Price $</span><input type="number" id="tmSlPrice" value="${mstate.slPrice ?? ""}" step="any" ${!mstate.useSl ? "disabled" : ""} /></label>
@@ -933,13 +888,11 @@ export async function openTradeModal(spec) {
               <label class="mini">Size %: <select id="tmPortionSel">${[25, 50, 75, 100].map((v) => `<option value="${v}" ${mstate.portionPct === v ? "selected" : ""}>${v}%</option>`).join("")}</select></label>
               <label class="mini" style="display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="tmReplaceChk" ${mstate.replaceExisting ? "checked" : ""}/> Replace existing SL/TP</label>
             ` : ""}
-            ${venue === "derivatives" ? `
-              <label class="mini">Trigger: <select id="tmTrigSel">${["mark", "last", "index"].map((t) => `<option ${mstate.triggerSignal === t ? "selected" : ""}>${t}</option>`).join("")}</select></label>
-            ` : ""}
+            <label class="mini">Trigger: <select id="tmTrigSel">${["mark", "last", "index"].map((t) => `<option ${mstate.triggerSignal === t ? "selected" : ""}>${t}</option>`).join("")}</select></label>
           </div>
         </div>
 
-        ${mstate.execErr ? `<div class="wb-err" style="margin-top:8px">${esc(mstate.execErr)}${mstate.permErr ? `<div class="mini" style="margin-top:4px">Key is currently read-only: enable <b>Create &amp; Modify Orders</b> (Spot) or <b>General API = Full Access</b> (Futures), or toggle <b>Dry-Run</b> in the header to simulate.</div>` : ""}</div>` : ""}
+        ${mstate.execErr ? `<div class="wb-err" style="margin-top:8px">${esc(mstate.execErr)}${mstate.permErr ? `<div class="mini" style="margin-top:4px">Key is currently read-only: set <b>General API = Full Access</b> on your Kraken Futures key, or toggle <b>Dry-Run</b> in the header to simulate.</div>` : ""}</div>` : ""}
         ${mstate.execMsg ? `<div class="why" style="margin-top:8px;border-left:2px solid var(--up)"><b class="up">${icon("check")} ${esc(mstate.execMsg)}</b></div>` : ""}
 
         <button type="button" class="scan" id="tmSubmitBtn" style="width:100%;padding:11px;margin-top:10px">
@@ -949,8 +902,8 @@ export async function openTradeModal(spec) {
     }
 
     const posHeaderTxt = pos
-      ? `${pos.side ? `<span class="side ${pos.side}">${pos.side.toUpperCase()}</span> ${pos.leverage}x` : "Spot"} · Size <b>${fmtQty(pos.size || pos.qty)}</b> · Entry ${fmtPx(pos.entry_price || pos.avg_entry_usd)}`
-      : `Crash Dips Score <b>${an.score ?? "–"}/100</b>`;
+      ? `<span class="side ${pos.side}">${String(pos.side).toUpperCase()}</span> ${pos.leverage}x · Size <b>${fmtQty(pos.size)}</b> · Entry ${fmtPx(pos.entry_price)}`
+      : `Scan Score <b>${an.score ?? "–"}/100</b>`;
 
     $(".tm-modal", host).innerHTML = `
       <div class="tm-head">
@@ -1005,9 +958,6 @@ export async function openTradeModal(spec) {
         } else if (key === "limit") {
           mstate.limitPrice = newPx;
           if ($("#tmLimitIn")) $("#tmLimitIn").value = String(newPx);
-        } else if (key.startsWith("tr_") && mstate.tranches) {
-          const idx = Number(key.slice(3));
-          if (mstate.tranches[idx]) mstate.tranches[idx].price = newPx;
         }
         renderImpactDom();
       },
@@ -1099,7 +1049,7 @@ export async function openTradeModal(spec) {
         const px = parseFloat(b.dataset.tpPx || b.dataset.snapTp);
         mstate.useTp = true;
         mstate.tpPrice = snapTick(px, tick);
-        if (mstate.mode === "intel") mstate.mode = pos ? "protect" : venue === "derivatives" ? "open_perp" : "open_spot";
+        if (mstate.mode === "intel") mstate.mode = pos ? "protect" : "open_perp";
         renderModal();
       })
     );
@@ -1108,7 +1058,7 @@ export async function openTradeModal(spec) {
         const px = parseFloat(b.dataset.slPx || b.dataset.snapSl);
         mstate.useSl = true;
         mstate.slPrice = snapTick(px, tick);
-        if (mstate.mode === "intel") mstate.mode = pos ? "protect" : venue === "derivatives" ? "open_perp" : "open_spot";
+        if (mstate.mode === "intel") mstate.mode = pos ? "protect" : "open_perp";
         renderModal();
       })
     );
@@ -1143,12 +1093,6 @@ export async function openTradeModal(spec) {
         renderModal();
       })
     );
-    $$("#tmSpotModeChips button").forEach((b) =>
-      b.addEventListener("click", () => {
-        mstate.spotMode = b.dataset.sm;
-        renderModal();
-      })
-    );
     $("#tmLimitIn")?.addEventListener("input", (e) => {
       const v = parseFloat(e.target.value);
       if (v > 0) {
@@ -1165,10 +1109,6 @@ export async function openTradeModal(spec) {
       mstate.leverage = parseFloat(e.target.value);
       syncChartLevels();
       renderImpactDom();
-    });
-    $("#tmSpotEurIn")?.addEventListener("input", (e) => {
-      const v = parseFloat(e.target.value);
-      if (v > 0) { mstate.spotEur = v; renderImpactDom(); }
     });
     $("#tmFlipChk")?.addEventListener("change", (e) => { mstate.flipOnClose = e.target.checked; });
 
@@ -1199,62 +1139,32 @@ export async function openTradeModal(spec) {
       let endpoint = "";
       let payload = {};
       if (mstate.mode === "protect") {
-        if (venue === "derivatives") {
-          endpoint = "/api/trade/deriv/protect";
-          payload = {
-            symbol: sp.symbol,
-            side: mstate.side,
-            size: pos.size,
-            mark_price: livePx,
-            stop_loss: mstate.useSl ? mstate.slPrice : null,
-            take_profit: mstate.useTp ? mstate.tpPrice : null,
-            portion_pct: mstate.portionPct,
-            trigger_signal: mstate.triggerSignal,
-            replace_existing: mstate.replaceExisting,
-            existing_orders: ctx.open_orders,
-            dry_run: mstate.dryRun,
-          };
-        } else {
-          endpoint = "/api/trade/spot/protect";
-          payload = {
-            pair: sp.pair,
-            asset_class: sp.asset_class,
-            qty: pos.available_qty || pos.qty,
-            live_price: livePx,
-            stop_loss: mstate.useSl ? mstate.slPrice : null,
-            take_profit: mstate.useTp ? mstate.tpPrice : null,
-            sl_pct_split: mstate.useSl && mstate.useTp ? mstate.slSplitPct : 100,
-            tp_pct_split: mstate.useSl && mstate.useTp ? mstate.tpSplitPct : 100,
-            replace_existing: mstate.replaceExisting,
-            existing_orders: ctx.open_orders,
-            dry_run: mstate.dryRun,
-          };
-        }
+        endpoint = "/api/trade/deriv/protect";
+        payload = {
+          symbol: sp.symbol,
+          side: mstate.side,
+          size: pos.size,
+          mark_price: livePx,
+          stop_loss: mstate.useSl ? mstate.slPrice : null,
+          take_profit: mstate.useTp ? mstate.tpPrice : null,
+          portion_pct: mstate.portionPct,
+          trigger_signal: mstate.triggerSignal,
+          replace_existing: mstate.replaceExisting,
+          existing_orders: ctx.open_orders,
+          dry_run: mstate.dryRun,
+        };
       } else if (mstate.mode === "close_reduce") {
-        if (venue === "derivatives") {
-          endpoint = "/api/trade/deriv/close";
-          payload = {
-            symbol: sp.symbol,
-            side: mstate.side,
-            size: pos.size,
-            portion_pct: mstate.portionPct,
-            order_type: mstate.orderType,
-            limit_price: mstate.orderType === "lmt" ? mstate.limitPrice : null,
-            flip: mstate.flipOnClose,
-            dry_run: mstate.dryRun,
-          };
-        } else {
-          endpoint = "/api/trade/spot/order";
-          payload = {
-            pair: sp.pair,
-            asset_class: sp.asset_class,
-            side: "sell",
-            order_type: mstate.orderType === "lmt" ? "limit" : "market",
-            volume: currentQty(),
-            price: mstate.orderType === "lmt" ? mstate.limitPrice : null,
-            dry_run: mstate.dryRun,
-          };
-        }
+        endpoint = "/api/trade/deriv/close";
+        payload = {
+          symbol: sp.symbol,
+          side: mstate.side,
+          size: pos.size,
+          portion_pct: mstate.portionPct,
+          order_type: mstate.orderType,
+          limit_price: mstate.orderType === "lmt" ? mstate.limitPrice : null,
+          flip: mstate.flipOnClose,
+          dry_run: mstate.dryRun,
+        };
       } else if (mstate.mode === "open_perp") {
         endpoint = "/api/trade/deriv/open";
         payload = {
@@ -1269,55 +1179,25 @@ export async function openTradeModal(spec) {
           trigger_signal: mstate.triggerSignal,
           dry_run: mstate.dryRun,
         };
-      } else if (mstate.mode === "open_spot") {
-        endpoint = "/api/trade/spot/order";
-        payload = {
-          pair: sp.pair,
-          asset_class: sp.asset_class,
-          side: "buy",
-          order_type: mstate.spotMode === "tranches" ? "limit" : (mstate.orderType === "mkt" ? "market" : "limit"),
-          volume: mstate.spotMode === "tranches" ? null : currentQty(),
-          price: mstate.spotMode === "tranches" ? null : mstate.limitPrice,
-          tranches: mstate.spotMode === "tranches" ? mstate.tranches : null,
-          eurusd,
-          dry_run: mstate.dryRun,
-        };
       } else if (mstate.mode === "swap") {
         const swFrom = defaults.swap_from;
         endpoint = "/api/trade/swap";
-        if (venue === "derivatives") {
-          payload = {
-            venue: "derivatives",
-            close_spec: { symbol: swFrom.symbol, side: swFrom.side, size: swFrom.size, portion_pct: 100 },
-            open_spec: {
-              symbol: sp.symbol,
-              side: mstate.side,
-              size: currentQty(),
-              order_type: mstate.orderType === "lmt" ? "lmt" : "mkt",
-              limit_price: mstate.orderType === "lmt" ? mstate.limitPrice : null,
-              leverage: mstate.leverage,
-              stop_loss: mstate.useSl ? mstate.slPrice : null,
-              take_profit: mstate.useTp ? mstate.tpPrice : null,
-              trigger_signal: mstate.triggerSignal,
-            },
-            dry_run: mstate.dryRun,
-          };
-        } else {
-          payload = {
-            venue: "spot",
-            close_spec: { pair: swFrom.pair, asset_class: swFrom.asset_type === "xstock" ? "tokenized_asset" : null, volume: swFrom.available_qty || swFrom.qty },
-            open_spec: {
-              pair: sp.pair,
-              asset_class: sp.asset_class,
-              order_type: mstate.spotMode === "tranches" ? "limit" : (mstate.orderType === "mkt" ? "market" : "limit"),
-              volume: mstate.spotMode === "tranches" ? null : currentQty(),
-              price: mstate.spotMode === "tranches" ? null : (mstate.orderType !== "mkt" ? mstate.limitPrice : null),
-              tranches: mstate.spotMode === "tranches" ? mstate.tranches : null,
-              eurusd,
-            },
-            dry_run: mstate.dryRun,
-          };
-        }
+        payload = {
+          venue: "derivatives",
+          close_spec: { symbol: swFrom.symbol, side: swFrom.side, size: swFrom.size, portion_pct: 100 },
+          open_spec: {
+            symbol: sp.symbol,
+            side: mstate.side,
+            size: currentQty(),
+            order_type: mstate.orderType === "lmt" ? "lmt" : "mkt",
+            limit_price: mstate.orderType === "lmt" ? mstate.limitPrice : null,
+            leverage: mstate.leverage,
+            stop_loss: mstate.useSl ? mstate.slPrice : null,
+            take_profit: mstate.useTp ? mstate.tpPrice : null,
+            trigger_signal: mstate.triggerSignal,
+          },
+          dry_run: mstate.dryRun,
+        };
       }
 
       const res = await apiJson(endpoint, { method: "POST", body: JSON.stringify(payload) });
@@ -1325,7 +1205,7 @@ export async function openTradeModal(spec) {
       const ordCount = (res.orders || []).length || ((res.close?.orders?.length || 0) + (res.open?.orders?.length || 0)) || 1;
       mstate.execMsg = res.dry_run
         ? `Dry-Run simulated ${ordCount} order(s) successfully (no live order sent).`
-        : `Successfully placed ${ordCount} order(s) on Kraken Pro!`;
+        : `Successfully placed ${ordCount} order(s) on Kraken Futures!`;
       showToast(mstate.execMsg, "ok");
       if (res.portfolio && spec.onExecuted) {
         spec.onExecuted(res.portfolio);

@@ -69,7 +69,7 @@ function sideBadgeHtml(side, labelOverride) {
 
 // ---------- 1. Macro & Perp Regime Header ----------
 export function renderPerpMacroSection(ctx) {
-  const { cstate, renderModeSwitchHtml, bindCommonModeSwitch, onStartPerpScan, onCancelScan, onRefreshMacro } = ctx;
+  const { cstate } = ctx;
   const el = $("#crashMacro");
   if (!el) return;
   const ps = cstate.perps;
@@ -97,13 +97,12 @@ export function renderPerpMacroSection(ctx) {
   if (!m) {
     el.innerHTML = `<div class="crash-top">
       <div class="ctx-lead">
-        <div class="phase-row">${renderModeSwitchHtml()}<span class="perp-badge">All Kraken Perpetuals · Long &amp; Short</span></div>
-        <h1>Perpetual Contracts Crash Suite</h1>
+        <div class="phase-row"><span class="perp-badge">All Kraken Perpetuals · Long &amp; Short</span></div>
+        <h1>Perpetuals</h1>
         <p>Loading VIX, S&amp;P 500, Nasdaq 100, Crypto Fear &amp; Greed, and live Kraken Futures funding…</p>
       </div>
       ${ctrlHtml}
     </div>`;
-    bindCommonModeSwitch();
     bindPerpMacroControls(ctx);
     return;
   }
@@ -161,12 +160,11 @@ export function renderPerpMacroSection(ctx) {
     <div class="crash-top">
       <div class="ctx-lead">
         <div class="phase-row">
-          ${renderModeSwitchHtml()}
           <span class="sev-pill ${sevCls}">Crash Severity ${sev}/100</span>
           <span class="phase-tag">${esc(reg.label || d.phase || "Live Regime")}</span>
           <span class="perp-badge">Perpetuals · ${esc((cstate.status?.settings?.region || "eu").toUpperCase())}</span>
         </div>
-        <h1>${esc(reg.stance || d.stance || "Dual-Side Crash Perpetuals Selection")}</h1>
+        <h1>${esc(reg.stance || "Dual-Side Crash Perpetuals Selection")}</h1>
         <p>${scanSub} <span class="muted">Liq buffer ≥${reg.liq_buffer || 1.6}× stop · Breadth ${pulse.pct_green_24h ?? "–"}% green 24h · ${pulse.pct_negative_funding ?? "–"}% neg funding.</span></p>
       </div>
       ${ctrlHtml}
@@ -196,7 +194,6 @@ export function renderPerpMacroSection(ctx) {
       ${eventsHtml ? `<div class="drv-cal"><b>Upcoming macro calendar:</b> <ul>${eventsHtml}</ul></div>` : ""}
     </details>
   `;
-  bindCommonModeSwitch();
   bindPerpMacroControls(ctx);
 }
 
@@ -846,7 +843,7 @@ function renderPerpWorkbenchTab(r, tab) {
         <table class="kv">
           <tr><th>Equity Fundamentals (${esc(inst.equity_ticker || r.display)})</th><th class="num">Value</th></tr>
           <tr><td class="muted">Sector / Market Cap</td><td class="num">${esc(eqS.sector || "–")} · ${fmtBigUsd(eqS.market_cap)}</td></tr>
-          <tr><td class="muted">Spot Dip Score (Quality / Val)</td><td class="num">${eqSc.score ?? "–"}/100 (${eqSc.pillars?.quality ?? "–"} / ${eqSc.pillars?.valuation ?? "–"})</td></tr>
+          <tr><td class="muted">Equity Score (Quality / Val)</td><td class="num">${eqSc.score ?? "–"}/100 (${eqSc.pillars?.quality ?? "–"} / ${eqSc.pillars?.valuation ?? "–"})</td></tr>
           <tr><td class="muted">Revenue YoY / Gross / FCF Margin</td><td class="num">${fmtPct(eqF.rev_growth_yoy_pct, 1, true)} / ${fmtPct(eqF.gross_margin_pct, 1)} / ${fmtPct(eqF.fcf_margin_pct, 1)}</td></tr>
           <tr><td class="muted">Net Cash (Cash − Debt)</td><td class="num ${cls(eqF.net_cash)}">${fmtBigUsd(eqF.net_cash)}</td></tr>
         </table>

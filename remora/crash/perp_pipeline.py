@@ -26,7 +26,7 @@ from ..sources import market as market_src
 from ..sources import news as news_src
 from . import ai as crash_ai
 from . import equity_data, macro as macro_mod, perp_scoring, scoring, universe
-from .pipeline import _sanitize_json
+from .util import sanitize_json
 
 log = logging.getLogger("remora.crash.perps")
 
@@ -108,7 +108,7 @@ def _public_perp_record(b: dict, include_full_chart: bool = False) -> dict:
     chart_4h = _build_perp_chart_series(cnds.get("4h") or {}, max_bars=lim)
     chart_1d = _build_perp_chart_series(cnds.get("1d") or {}, max_bars=lim)
     rec_plan = b.get("recommended_plan")
-    return _sanitize_json({
+    return sanitize_json({
         "symbol": b["symbol"],
         "display": b["display"],
         "name": b["name"],
@@ -559,7 +559,7 @@ class PerpCrashScanner:
 
         for b in bundles:
             inst_d = b["inst"]
-            # Run Spot equity scorer for equity/ETF perps to reuse 6-pillar quality/valuation/catalysts
+            # Run the equity scorer for equity/ETF perps to reuse its quality/valuation/catalyst pillars
             eq_cat = None
             if inst_d.get("equity_ticker"):
                 eq_tick = inst_d["equity_ticker"]
@@ -748,7 +748,7 @@ class PerpCrashScanner:
             "notes": self.notes,
         }
         results = [_public_perp_record(b, include_full_chart=False) for b in bundles]
-        return {"summary": _sanitize_json(summary), "results": results}
+        return {"summary": sanitize_json(summary), "results": results}
 
 
 _PERP_LIST_MEM: tuple[float, list[kraken_fut.Instrument]] | None = None
@@ -771,14 +771,14 @@ def _resolve_perp_instrument(raw: str, insts: list[kraken_fut.Instrument]) -> kr
         return None
     alias_map = {"GOLD": "XAU", "SILVER": "XAG", "COPPER": "XCU", "OIL": "WTIOIL", "WTI": "WTIOIL", "BRENT": "BRENTOIL", "NASDAQ": "US100"}
     q = alias_map.get(q, q)
-    if q == "BTC":
-        q = "XBT"
+    # Kraken names bitcoin XBT in symbols (PF_XBTUSD) but currently lists its base as BTC.
+    names = {"BTC", "XBT"} if q in ("BTC", "XBT") else {q}
 
     for inst in insts:
         if inst.symbol.upper() == q:
             return inst
     for inst in insts:
-        if inst.base.upper() == q or (inst.equity_ticker and inst.equity_ticker.upper() == q):
+        if inst.base.upper() in names or (inst.equity_ticker and inst.equity_ticker.upper() == q):
             return inst
     # Try stripping/adding trailing X (e.g. NVDA -> NVDAx, ANTx -> ANT)
     q_nox = q[:-1] if q.endswith("X") else q

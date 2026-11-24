@@ -1,14 +1,13 @@
-"""Unit & integration tests for the Remora Crash Dips & Spot xStocks Research Tool."""
+"""Tests for the macro crash diagnosis, the equity scorer behind stock perps, and the scan storage/API."""
 
 from __future__ import annotations
 
 import numpy as np
-import pytest
 from fastapi.testclient import TestClient
 
 from remora import storage
 from remora.config import Settings, update_settings
-from remora.crash import macro, scoring, spot_plan, universe
+from remora.crash import macro, scoring, universe
 from remora.server import app
 
 
@@ -153,13 +152,7 @@ def _make_bundle(
     }
 
 
-def test_ticker_normalization():
-    assert universe.normalize_user_ticker("NVDAx/USD") == ("NVDA", "NVDAx")
-    assert universe.normalize_user_ticker("nvda") == ("NVDA", None)
-    assert universe.normalize_user_ticker("BRK.Bx") == ("BRK.B", "BRK.Bx")
-    assert universe.normalize_user_ticker("brk-b") == ("BRK.B", None)
-    assert universe.normalize_user_ticker("ANTx") == ("ANT", "ANTx")
-    assert universe.normalize_user_ticker("MSFtx") == ("MSFT", "MSFTx")
+def test_ticker_mapping_and_cohorts():
     assert universe.underlying_to_nasdaq("BRK.B") == "BRK/B"
     assert "Hyperscaler" in universe.classify_cohort("MSFT", False)
     assert "Semiconductors" in universe.classify_cohort("TSM", False)
@@ -171,8 +164,7 @@ def test_macro_crash_diagnosis_phases():
     diag = m_crash["diagnosis"]
     assert diag["severity_score"] >= 70
     assert "Capitulation" in diag["phase"]
-    assert diag["cash_reserve_pct"] == 0.25
-    assert diag["tranche_weights"] == [0.35, 0.35, 0.30]
+    assert "stance" not in diag and "tranche_weights" not in diag
     assert "valuation reset" in diag["credit_verdict"].lower()
 
     m_calm = _sample_macro(vix_close=16.0, spy_1w=0.5)
@@ -180,7 +172,7 @@ def test_macro_crash_diagnosis_phases():
     diag_calm = macro._diagnose_crash(
         m_calm["benchmarks"], m_calm["sectors"], m_calm["vix"], m_calm["treasury"], m_calm["credit"]
     )
-    assert diag_calm["cash_reserve_pct"] == 0.05
+    assert diag_calm["phase"] == "Normal / Post-Bounce Stabilization"
 
 
 def test_scoring_clean_compounder_vs_impaired_nvda_and_leveraged_etf():
@@ -233,54 +225,18 @@ def test_scoring_short_history_new_listing_has_no_1w_return():
     assert any("off 52-week peak" in p for p in sc["narrative"]["bull_points"])
 
 
-def test_spot_plan_and_sector_capped_portfolio():
-    m = _sample_macro(vix_close=35.89, spy_1w=-8.6)
-    pooled = {"n": 50, "win_20d": 0.65, "med_20d_pct": 5.0}
-
-    # Create 4 strong_buy stocks: 3 in Technology, 1 in Health Care, plus 1 not_on_kraken
-    items = []
-    for sym, sec, etf, trad in [
-        ("MSFT", "Technology", "XLK", "online_24_7"),
-        ("AVGO", "Technology", "XLK", "spot_market_hours"),
-        ("TSM", "Technology", "XLK", "spot_market_hours"),
-        ("LLY", "Health Care", "XLV", "spot_market_hours"),
-        ("INTU", "Technology", "XLK", "not_on_kraken"),
-    ]:
-        b = _make_bundle(sym, sector=sec, sector_etf=etf, tradability=trad)
-        sc = scoring.score_ticker(b, m, pooled)
-        b.update(sc)
-        plan = spot_plan.build_spot_plan(b, sc, m, spot_capital_eur=1000.0, spot_fee_pct=0.0026, eurusd=1.08)
-        assert plan is not None
-        assert len(plan["tranches"]) == 3
-        assert sum(t["pct"] for t in plan["tranches"]) == 100
-        assert plan["tranches"][0]["price"] > plan["tranches"][1]["price"] > plan["tranches"][2]["price"] > plan["invalidation"]
-        assert plan["target"] > plan["avg_entry"]
-        b["spot_plan"] = plan
-        items.append(b)
-
-    pf = spot_plan.build_spot_portfolio(items, m, spot_capital_eur=1000.0)
-    # Cash reserve must be at least target 25% (€250) when VIX=35.89
-    assert pf["cash_reserve_eur"] >= 249.0
-    assert pf["deployed_eur"] <= 750.01
-    # Sector cap: Technology <= 40% of deployable (€300)
-    tech_alloc = sum(p["alloc_eur"] for p in pf["positions"] if p["sector"] == "Technology")
-    assert tech_alloc <= 300.01
-    # INTU (not_on_kraken) excluded
-    assert all(p["underlying"] != "INTU" for p in pf["positions"])
-    # Tranche 1 now + resting limits == deployed
-    assert pytest.approx(pf["tranche1_now_eur"] + pf["resting_limits_eur"], abs=0.1) == pf["deployed_eur"]
-
-
 def test_storage_crash_tables_and_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test_crash.db")
     storage.init()
 
-    sid = storage.create_crash_scan("core")
-    storage.finish_crash_scan(sid, "done", {"scope": "core", "counts": {"strong_buy": 2}}, [{"underlying": "MSFT", "score": 84.1}])
+    sid = storage.create_crash_scan()
+    storage.finish_crash_scan(sid, "done", {"counts": {"strong_trade": 2}}, [{"symbol": "PF_XBTUSD", "score": 84.1}])
     got = storage.get_crash_scan(sid)
     assert got is not None
     assert got["status"] == "done"
-    assert got["results"][0]["underlying"] == "MSFT"
+    assert got["mode"] == "perps"
+    assert got["results"][0]["symbol"] == "PF_XBTUSD"
+    assert storage.get_crash_scan()["id"] == sid
     assert len(storage.list_crash_scans()) == 1
 
     storage.save_research_cache("TSM:ai=0", {"underlying": "TSM", "score": 91.2})
@@ -288,10 +244,10 @@ def test_storage_crash_tables_and_settings(tmp_path, monkeypatch):
     assert cached is not None and cached["score"] == 91.2
     assert storage.get_research_cache("TSM:ai=0", max_age_s=-1) is None
 
-    s = update_settings(Settings(), {"spot_capital_eur": 2500, "spot_fee_pct": 0.0016, "crash_scan_scope": "all"}, persist=False)
-    assert s.spot_capital_eur == 2500.0
-    assert s.spot_fee_pct == 0.0016
-    assert s.crash_scan_scope == "all"
+    # Spot settings saved by older versions are ignored.
+    s = update_settings(Settings(), {"spot_capital_eur": 2500, "crash_mode": "spot", "capital_eur": 300}, persist=False)
+    assert s.capital_eur == 300.0
+    assert not any(k.startswith("spot_") or k.startswith("crash_") for k in s.to_dict())
 
 
 def test_server_crash_endpoints(tmp_path, monkeypatch):
@@ -312,8 +268,9 @@ def test_server_crash_endpoints(tmp_path, monkeypatch):
     assert r_st.status_code == 200
     js = r_st.json()
     assert js["running"] is False
-    assert "macro" in js["stage_order"]
-    assert "spot_capital_eur" in js["settings"]
+    assert js["mode"] == "perps"
+    assert "positioning" in js["stage_order"]
+    assert "spot_capital_eur" not in js["settings"]
 
     r_lat = client.get("/api/crash/latest")
     assert r_lat.status_code == 200

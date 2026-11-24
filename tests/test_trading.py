@@ -6,16 +6,14 @@ import base64
 import hashlib
 import hmac
 import inspect
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import urlencode
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from remora import config, storage
-from remora import server as remora_server
 from remora.config import Settings
-from remora.crash import universe as crash_universe
 from remora.net import FetchError
 from remora.server import app
 from remora.sources import kraken as kraken_fut
@@ -69,7 +67,7 @@ def test_validate_sl_tp_long_and_short():
         kt.validate_sl_tp("short", 100.0, 108.0, 102.0)
 
 
-def test_compute_order_impact_linear_inverse_spot_and_locked_profit():
+def test_compute_order_impact_linear_inverse_and_locked_profit():
     # Linear LONG with trailing SL above entry (locked-in gain)
     imp_lin = kt.compute_order_impact(
         venue="derivatives", symbol="PF_SOLUSD", side="long",
@@ -108,20 +106,7 @@ def test_compute_order_impact_linear_inverse_spot_and_locked_profit():
     assert imp_inv["take_profit"]["pnl_from_entry_usd"] == pytest.approx(250.0, abs=0.01)
     assert imp_inv["stop_loss"]["pnl_from_entry_usd"] < 0
 
-    # Spot position
-    imp_sp = kt.compute_order_impact(
-        venue="spot", symbol="NVDAx", side="long",
-        qty=5.0, entry_price=100.0, mark_price=105.0,
-        target_price=125.0, stop_price=90.0,
-        margin_used_usd=500.0, account_equity_usd=1000.0, eurusd=1.0, fee_rate=0.0026,
-    )
-    assert imp_sp["take_profit"]["dist_from_mark_pct"] == pytest.approx(19.05, abs=0.02)
-    assert imp_sp["take_profit"]["pnl_from_entry_eur"] > 120.0
-    assert imp_sp["stop_loss"]["pnl_from_entry_eur"] < -50.0
-    assert imp_sp["rr_ratio"] > 1.2
-
-
-# ---------------- 3. Error Handling, Place-Before-Cancel & Spot xStock ----------------
+# ---------------- 3. Error Handling & Place-Before-Cancel ----------------
 
 @pytest.mark.asyncio
 async def test_futures_send_order_rejections_and_permission_flags():
@@ -230,58 +215,17 @@ async def test_execute_deriv_protect_place_then_cancel_safety(tmp_path, monkeypa
     assert all(c[0] != "cancel" for c in calls)
 
 
-@pytest.mark.asyncio
-async def test_execute_spot_order_tokenized_asset_and_convert_only(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "spot_test.db")
-    storage.init()
-    b64_secret = base64.b64encode(b"spot-secret-key-bytes-1234567890").decode("ascii")
-    captured_posts: list[dict[str, str]] = []
-
-    class FakeSpotFetcher:
-        async def post_form(self, url, body_str, **kw):
-            parsed = {k: v[0] for k, v in parse_qs(body_str).items()}
-            captured_posts.append(parsed)
-            return {"error": [], "result": {"descr": {"order": "buy 1.25 NVDAxUSD @ limit 135.0"}, "txid": ["OSPOT-TX-1"]}}
-
-    res = await kt.execute_spot_order(
-        FakeSpotFetcher(),
-        {"spot_key": "sk", "spot_secret": b64_secret},
-        Settings(),
-        pair="NVDAx/USD",
-        asset_class="tokenized_asset",
-        side="buy",
-        order_type="limit",
-        volume=1.25,
-        price=135.0,
-        dry_run=False,
-    )
-    assert res["ok"] is True
-    assert res["orders"][0]["order_id"] == "OSPOT-TX-1"
-    assert captured_posts[0]["pair"] == "NVDAx/USD"
-    assert captured_posts[0]["asset_class"] == "tokenized_asset"
-    assert captured_posts[0]["type"] == "buy"
-    assert captured_posts[0]["ordertype"] == "limit"
-
-    # Convert-only empty pair rejects cleanly
-    with pytest.raises(kt.KrakenTradeError, match="Convert-only"):
-        await kt.execute_spot_order(
-            FakeSpotFetcher(),
-            {"spot_key": "sk", "spot_secret": b64_secret},
-            Settings(),
-            pair="",
-            asset_class="tokenized_asset",
-            side="buy",
-        )
-
-
 def test_kraken_trade_no_withdrawals_and_account_stays_read_only():
     trade_src = inspect.getsource(kt).lower()
     for forbidden in ("/0/private/withdraw", "/0/private/deposit", "/withdrawal", "withdrawfunds", "wallettransfer", "transferfunds"):
         assert forbidden not in trade_src
 
-    for cls in (kt.KrakenFuturesTradeClient, kt.KrakenSpotTradeClient):
-        for attr in dir(cls):
-            assert not any(tok in attr.lower() for tok in ("withdraw", "deposit", "transfer"))
+    for attr in dir(kt.KrakenFuturesTradeClient):
+        assert not any(tok in attr.lower() for tok in ("withdraw", "deposit", "transfer"))
+
+    # No Kraken Spot order path is left.
+    assert not hasattr(kt, "KrakenSpotTradeClient")
+    assert not hasattr(kt, "execute_spot_order") and not hasattr(kt, "execute_spot_protect")
 
     acct_src = inspect.getsource(ka).lower()
     for forbidden in ("/0/private/addorder", "/0/private/cancelorder", "sendorder", "editorder", "cancelorder"):
@@ -295,8 +239,6 @@ def test_trade_api_endpoints_dry_run_and_ui_serving(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "settings.json")
     monkeypatch.setattr(config, "KRAKEN_KEYS_PATH", tmp_path / "kraken_keys.json")
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "api_trade.db")
-    monkeypatch.delenv("KRAKEN_SPOT_API_KEY", raising=False)
-    monkeypatch.delenv("KRAKEN_SPOT_API_SECRET", raising=False)
     monkeypatch.delenv("KRAKEN_FUTURES_API_KEY", raising=False)
     monkeypatch.delenv("KRAKEN_FUTURES_API_SECRET", raising=False)
     storage.init()
@@ -319,15 +261,6 @@ def test_trade_api_endpoints_dry_run_and_ui_serving(tmp_path, monkeypatch):
     t_arr = np.array([1700000000 + i * 14400 for i in range(10)], dtype=float)
     c_arr = np.array([133.0 + i for i in range(10)], dtype=float)
     stub_candles = {"t": t_arr, "o": c_arr - 1.0, "h": c_arr + 2.0, "l": c_arr - 3.0, "c": c_arr, "v": np.full(10, 500.0)}
-    stub_xstocks = [
-        crash_universe.XStockInstrument(
-            pair="NVDAx/USD", altname="NVDAxUSD", base="NVDAx", underlying="NVDA",
-            nasdaq_symbol="NVDA", quote="USD", status="online", tradability="online_24_7",
-            ordermin=0.01, tick_size=0.01, kraken_bid=134.9, kraken_ask=135.1,
-            kraken_mid=135.0, kraken_spread_pct=0.15,
-        ),
-    ]
-
     async def fake_perps(f, region):
         return stub_inst, []
 
@@ -343,35 +276,15 @@ def test_trade_api_endpoints_dry_run_and_ui_serving(tmp_path, monkeypatch):
     async def fake_eurusd(f):
         return 1.08
 
-    async def fake_xstocks(f):
-        return stub_xstocks, {"NVDA": "NVDAx"}
-
-    async def fake_spot_candles(f, symbol, pair, asset_class, tf, bars):
-        return [[1700000000 + i * 86400, 130.0 + i, 132.0 + i, 129.0 + i, 131.0 + i, 1000.0, None, None, None] for i in range(10)]
-
     monkeypatch.setattr(kraken_fut, "get_perpetuals", fake_perps)
     monkeypatch.setattr(kraken_fut, "get_tickers", fake_tickers)
     monkeypatch.setattr(kraken_fut, "get_candles", fake_candles)
     monkeypatch.setattr(kraken_fut, "get_eurusd", fake_eurusd)
-    monkeypatch.setattr(crash_universe, "fetch_kraken_xstocks", fake_xstocks)
-    monkeypatch.setattr(remora_server, "_fetch_spot_candles", fake_spot_candles)
 
-    # Seed portfolio snapshot with an unprotected perp and spot xStock
+    # Seed portfolio snapshot with an unprotected perp
     pf_payload = {
         "connected": True,
         "combined": {"eurusd": 1.08, "total_value_eur": 1200.0},
-        "spot": {
-            "connected": True,
-            "summary": {"total_value_eur": 800.0, "cash_value_eur": 300.0},
-            "positions": [
-                {
-                    "asset": "NVDAX", "display": "NVDAx", "underlying": "NVDA", "xstock": "NVDAx",
-                    "asset_type": "xstock", "pair": "NVDAx/USD", "qty": 2.0, "available_qty": 2.0,
-                    "price_usd": 135.0, "avg_entry_usd": 130.0, "value_eur": 250.0, "value_usd": 270.0,
-                    "open_orders": [],
-                }
-            ],
-        },
         "derivatives": {
             "connected": True,
             "account": {"margin_equity_eur": 400.0, "available_margin_eur": 300.0},
@@ -406,10 +319,9 @@ def test_trade_api_endpoints_dry_run_and_ui_serving(tmp_path, monkeypatch):
     assert d_ctx["position"]["size"] == 2.0
     assert d_ctx["ticker"]["mark"] == 140.0
 
-    r_sctx = client.get("/api/trade/context/spot/NVDA?tf=1d")
-    assert r_sctx.status_code == 200
-    assert r_sctx.json()["spec"]["pair"] == "NVDAx/USD"
-    assert r_sctx.json()["spec"]["asset_class"] == "tokenized_asset"
+    # Kraken Spot is not supported anywhere
+    assert client.get("/api/trade/context/spot/NVDA?tf=1d").status_code == 400
+    assert client.get("/api/trade/candles/spot/NVDA").status_code == 400
 
     # Live execution without keys fails with 400
     r_live = client.post("/api/trade/deriv/protect", json={
@@ -447,29 +359,8 @@ def test_trade_api_endpoints_dry_run_and_ui_serving(tmp_path, monkeypatch):
     })
     assert r_op.status_code == 200 and len(r_op.json()["orders"]) == 3
 
-    # Spot protect & split validation & 3-tranche order
-    r_sp_bad = client.post("/api/trade/spot/protect", json={
-        "pair": "NVDAx/USD", "asset_class": "tokenized_asset", "qty": 2.0, "live_price": 135.0,
-        "stop_loss": 120.0, "take_profit": 160.0, "sl_pct_split": 60, "tp_pct_split": 60, "dry_run": True,
-    })
-    assert r_sp_bad.status_code == 400
-
-    r_sp_ok = client.post("/api/trade/spot/protect", json={
-        "pair": "NVDAx/USD", "asset_class": "tokenized_asset", "qty": 2.0, "live_price": 135.0,
-        "stop_loss": 120.0, "take_profit": 160.0, "sl_pct_split": 50, "tp_pct_split": 50, "dry_run": True,
-    })
-    assert r_sp_ok.status_code == 200 and len(r_sp_ok.json()["orders"]) == 2
-
-    r_tr = client.post("/api/trade/spot/order", json={
-        "pair": "NVDAx/USD", "asset_class": "tokenized_asset", "side": "buy", "order_type": "limit",
-        "tranches": [
-            {"label": "T1", "price": 134.0, "eur": 100.0},
-            {"label": "T2", "price": 128.0, "eur": 80.0},
-            {"label": "T3", "price": 122.0, "eur": 60.0},
-        ],
-        "dry_run": True,
-    })
-    assert r_tr.status_code == 200 and len(r_tr.json()["orders"]) == 3
+    for path in ("/api/trade/spot/protect", "/api/trade/spot/order"):
+        assert client.post(path, json={"pair": "NVDAx/USD", "dry_run": True}).status_code in (404, 405)
 
     # Swap & Cancel & Order Log
     r_sw = client.post("/api/trade/swap", json={
@@ -479,9 +370,12 @@ def test_trade_api_endpoints_dry_run_and_ui_serving(tmp_path, monkeypatch):
         "dry_run": True,
     })
     assert r_sw.status_code == 200 and r_sw.json()["close"]["ok"] and r_sw.json()["open"]["ok"]
+    r_sw_spot = client.post("/api/trade/swap", json={"venue": "spot", "close_spec": {}, "open_spec": {}, "dry_run": True})
+    assert r_sw_spot.status_code == 400
 
     r_can_ord = client.post("/api/trade/cancel", json={"venue": "derivatives", "order_id": "dry-fut-1", "symbol": "PF_SOLUSD", "dry_run": True})
     assert r_can_ord.status_code == 200 and r_can_ord.json()["status"] == "dry_run_cancelled"
+    assert client.post("/api/trade/cancel", json={"venue": "spot", "order_id": "O1", "dry_run": True}).status_code == 400
 
     r_log = client.get("/api/trade/orders?limit=50")
     assert r_log.status_code == 200

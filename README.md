@@ -1,6 +1,12 @@
 # Remora
 
-Sunday trades on Kraken Futures stock and index perpetuals: the **weekend reversal**.
+Kraken Futures perpetuals only. Remora has no spot trading. It does two things:
+
+- **Sunday trades**: the weekend reversal on stock and index perps (below).
+- **Perpetuals**: a long/short scan of every Kraken perp contract, with per-contract research.
+
+The **Portfolio manager** tab syncs your Kraken Futures account, checks each open perp's
+stop, liquidation buffer and edge, and places orders (stop-loss/take-profit, close, flip, swap).
 
 ```
 uv run remora          # opens http://127.0.0.1:8787
@@ -26,7 +32,9 @@ at 10:30 New York on Monday. Weekends next to a NYSE holiday are skipped.
 ## Setup
 
 1. Install [uv](https://docs.astral.sh/uv/) (or `pip install -e .` in a Python 3.11+ venv).
-2. `uv run remora`. No API keys are needed: the Sunday check only uses Kraken's public prices.
+2. `uv run remora`. No API keys are needed: the Sunday check and the Perpetuals scan only use
+   public prices. To use the Portfolio manager, add a Kraken Futures API key in **Settings**
+   (read-only to sync, Full Access to place orders; never enable withdrawals).
    Capital, margin and leverage limits and the risk profile are in the **Settings** drawer and
    saved to `data/settings.json`.
 
@@ -45,7 +53,7 @@ at 10:30 New York on Monday. Weekends next to a NYSE holiday are skipped.
 - Backtest: 193 trades, +1.4% per trade after costs, 57% green, worst −11%. Almost all of the
   profit came from Aug–Nov 2026; Nov 2025–Jul 2026 was break-even. Start small.
 - When several stocks moved together, the positions win or lose together; the page warns you.
-- Remora never places orders.
+- Remora places orders only when you click a trade button, and Dry-Run mode in Settings simulates them.
 
 ## Backtest
 

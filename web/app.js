@@ -1,4 +1,4 @@
-// Remora UI: Portfolio Manager (default), Sunday trades, and Crash dips. Vanilla ES module, no build step.
+// Remora UI: Portfolio Manager (default), Sunday trades, and the Perpetuals scan. Vanilla ES module, no build step.
 import { icon } from "/static/icons.js";
 import {
   initCrash,
@@ -50,7 +50,7 @@ async function api(path, opts = {}) {
 const VIEW_TITLES = {
   portfolio: "Remora · Portfolio manager",
   weekend: "Remora · Sunday trades",
-  crash: "Remora · Crash dips",
+  crash: "Remora · Perpetuals",
 };
 
 function switchView(v) {
@@ -88,18 +88,9 @@ const SETTINGS_FORM = [
   ["Money", [
     ["capital_eur", "Capital (€)", "number"], ["margin_min_eur", "Min margin per trade (€)", "number"], ["margin_max_eur", "Max margin per trade (€)", "number"],
     ["leverage_min", "Min leverage", "number"], ["leverage_max", "Max leverage", "number"],
-    ["max_positions", "Max open positions", "number", "Used by the perpetuals crash book"],
+    ["max_positions", "Max open positions", "number", "Used by the Perpetuals book"],
     ["risk_profile", "Risk profile", ["conservative", "balanced", "growth"], "growth = ¼ Kelly, ≤3% of capital lost per stop"],
     ["max_portfolio_margin_pct", "Max share of capital as margin", "number"],
-  ]],
-  ["Spot xStocks (Crash Dips)", [
-    ["spot_capital_eur", "Spot capital (€)", "number", "Zero-leverage Kraken xStocks dip budget"],
-    ["spot_fee_pct", "Kraken Spot fee", "number", "0.0026 = 0.26% taker / 0.0016 maker"],
-    ["crash_scan_scope", "Default crash scope", ["core", "all"], "core = ~85 major liquid stocks/ETFs; all = all 178 Spot xStocks"],
-  ]],
-  ["Portfolio Manager", [
-    ["portfolio_view_mode", "Default venue view", ["all", "spot", "derivatives"]],
-    ["portfolio_hide_dust", "Hide spot dust (<1 €)", "checkbox"],
   ]],
   ["Trading Execution", [
     ["trading_dry_run", "Dry-Run / Paper mode", "checkbox", "Simulate order placements locally without sending live Kraken orders"],
@@ -136,7 +127,7 @@ function renderSettings() {
   }).join("")}</fieldset>`).join("") + `<button class="save" type="submit">Save settings</button>`;
 
   const slot = ensureDrawerKrakenSlot();
-  slot.innerHTML = `<div class="drawer-k-head"><h3>Kraken Pro Read-Only API</h3><button type="button" class="mini-btn" id="drawerSyncCapBtn">Sync Capital from Kraken</button></div><div id="drawerKrakenKeys"></div>`;
+  slot.innerHTML = `<div class="drawer-k-head"><h3>Kraken Futures API</h3><button type="button" class="mini-btn" id="drawerSyncCapBtn">Sync Capital from Kraken</button></div><div id="drawerKrakenKeys"></div>`;
   renderKrakenKeysControls($("#drawerKrakenKeys"), {
     compact: true,
     onChanged: () => renderSettings(),
@@ -300,7 +291,7 @@ async function renderWeekend(force = false) {
   $$("[data-wk-pfjump]", el).forEach((btn) =>
     btn.addEventListener("click", () => {
       switchView("portfolio");
-      jumpToPortfolioPosition(btn.dataset.wkPfjump, "derivatives");
+      jumpToPortfolioPosition(btn.dataset.wkPfjump);
     })
   );
   const openWkModal = (sym, mode = "open_perp") => {
@@ -491,9 +482,9 @@ setCrashHandlers({
   onScanDone: async () => {
     await onCrashScanCompleted();
   },
-  onOpenPortfolioPosition: (symbol, venue) => {
+  onOpenPortfolioPosition: (symbol) => {
     switchView("portfolio");
-    jumpToPortfolioPosition(symbol, venue);
+    jumpToPortfolioPosition(symbol);
   },
   onOpenTradeModal: handleOpenModalFromView,
   onQuickExecute: handleQuickExecFromView,
@@ -505,13 +496,13 @@ initPortfolio({
     setPortfolioData(pf);
     if (state.activeView === "weekend") renderWeekend();
   },
-  onInspectInCrash: async (symbol, mode) => {
+  onInspectInCrash: async (symbol) => {
     switchView("crash");
-    await openCrashResearch(symbol, mode);
+    await openCrashResearch(symbol);
   },
-  onRunCrashScan: async (mode) => {
+  onRunCrashScan: async () => {
     switchView("crash");
-    await triggerCrashScanFromExternal(mode);
+    await triggerCrashScanFromExternal();
   },
   onSettingsSynced: (newSettings) => {
     state.settings = newSettings;

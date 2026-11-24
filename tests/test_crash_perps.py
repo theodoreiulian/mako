@@ -219,6 +219,26 @@ def test_derivs_symbol_normalization():
     assert mp["PEPE"] == "1000PEPEUSDT"
 
 
+def test_resolve_perp_instrument_btc_xbt_and_aliases():
+    from remora.crash.perp_pipeline import _resolve_perp_instrument
+
+    def mk(symbol, base, ac="crypto"):
+        return kraken.Instrument(
+            symbol=symbol, base=base, category="x", asset_class=ac, description="", name_hint="",
+            max_leverage=10.0, initial_margin=0.1, maint_margin=0.05, min_qty=0.001, tick_size=0.5, region_ok=True,
+        )
+
+    # Kraken currently lists bitcoin as base BTC under the PF_XBTUSD symbol; older data used XBT.
+    for btc_base in ("BTC", "XBT"):
+        insts = [mk("PF_ETHUSD", "ETH"), mk("PF_XBTUSD", btc_base), mk("PF_XAUUSD", "XAU", "commodity"), mk("PF_NVDAXUSD", "NVDAx", "stock")]
+        for q in ("BTC", "btc", "XBT", "$BTC", "PF_XBTUSD"):
+            got = _resolve_perp_instrument(q, insts)
+            assert got is not None and got.symbol == "PF_XBTUSD", (btc_base, q)
+        assert _resolve_perp_instrument("gold", insts).symbol == "PF_XAUUSD"
+        assert _resolve_perp_instrument("NVDA", insts).symbol == "PF_NVDAXUSD"
+        assert _resolve_perp_instrument("NOPE", insts) is None
+
+
 def test_risk_plan_crash_liq_buffer_and_overrides():
     inst = kraken.Instrument(
         symbol="PF_XBTUSD", base="XBT", category="Layer 1", asset_class="crypto",
@@ -379,35 +399,32 @@ def test_storage_and_server_perp_endpoints(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test_perp.db")
     storage.init()
 
+    # A legacy spot xStocks scan saved by an older version must never surface.
     sid_spot = storage.create_crash_scan("core", mode="spot")
     storage.finish_crash_scan(sid_spot, "done", {"mode": "spot"}, [{"underlying": "MSFT", "score": 82.0}])
 
     sid_perp = storage.create_crash_scan("all", mode="perps")
     storage.finish_crash_scan(sid_perp, "done", {"mode": "perps", "portfolio": {"positions": []}}, [{"symbol": "PF_XBTUSD", "score": 74.0}])
 
-    got_spot = storage.get_crash_scan(mode="spot")
-    got_perp = storage.get_crash_scan(mode="perps")
-    assert got_spot is not None and got_spot["id"] == sid_spot and got_spot["mode"] == "spot"
+    sid_spot_newer = storage.create_crash_scan("core", mode="spot")
+    storage.finish_crash_scan(sid_spot_newer, "done", {"mode": "spot"}, [{"underlying": "NVDA", "score": 70.0}])
+
+    got_perp = storage.get_crash_scan()
     assert got_perp is not None and got_perp["id"] == sid_perp and got_perp["mode"] == "perps"
 
-    s = update_settings(Settings(), {"crash_mode": "perps", "max_positions": 6}, persist=False)
-    assert s.crash_mode == "perps"
+    s = update_settings(Settings(), {"max_positions": 6}, persist=False)
     assert s.max_positions == 6
-    assert update_settings(Settings(), {"crash_mode": "bogus"}, persist=False).crash_mode == "spot"
 
     client = TestClient(app)
     assert client.get("/static/crash_perps.js").status_code == 200
     st = client.get("/api/crash/status").json()
-    assert "perp_stage_order" in st and "positioning" in st["perp_stage_order"]
-    assert st["mode"] in ("spot", "perps")
+    assert st["mode"] == "perps"
+    assert "positioning" in st["stage_order"]
 
-    lat_perp = client.get("/api/crash/latest?mode=perps").json()
-    assert lat_perp["mode"] == "perps"
-    assert lat_perp["scan"]["id"] == sid_perp
-
-    lat_spot = client.get("/api/crash/latest?mode=spot").json()
-    assert lat_spot["mode"] == "spot"
-    assert lat_spot["scan"]["id"] == sid_spot
+    for q in ("", "?mode=perps", "?mode=spot"):
+        lat = client.get(f"/api/crash/latest{q}").json()
+        assert lat["mode"] == "perps"
+        assert lat["scan"]["id"] == sid_perp
 
 
 def test_toxic_hacked_squeeze_contract_is_capped_at_watch():

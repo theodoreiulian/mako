@@ -84,15 +84,7 @@ class Settings:
     maker_fee: float = 0.0002
     min_volume_usd: float = 150_000.0  # 24h volume below this is flagged illiquid
 
-    # Spot xStocks (Crash Dips tool)
-    spot_capital_eur: float = 1000.0
-    spot_fee_pct: float = 0.0026  # Kraken Spot taker / Convert estimate (0.26%)
-    crash_scan_scope: str = "core"  # "core" (~80 flagship liquid xStocks) | "all" (all Kraken spot xStocks)
-    crash_mode: str = "spot"  # "spot" (Spot xStocks) | "perps" (All Kraken Perpetual Contracts)
-
-    # Portfolio Manager
-    portfolio_view_mode: str = "all"  # "all" | "spot" | "derivatives"
-    portfolio_hide_dust: bool = True
+    # Trading
     trading_dry_run: bool = False
 
     # AI
@@ -151,15 +143,7 @@ def update_settings(s: Settings, patch: dict, persist: bool = True) -> Settings:
     data["margin_max_eur"] = max(data["margin_min_eur"], data["margin_max_eur"])
     data["leverage_min"] = max(1.0, data["leverage_min"])
     data["leverage_max"] = max(data["leverage_min"], data["leverage_max"])
-    data["spot_capital_eur"] = max(25.0, data["spot_capital_eur"])
-    data["spot_fee_pct"] = max(0.0, min(0.05, data["spot_fee_pct"]))
     data["max_positions"] = max(1, min(12, data["max_positions"]))
-    if data["crash_scan_scope"] not in ("core", "all"):
-        data["crash_scan_scope"] = "core"
-    if data["crash_mode"] not in ("spot", "perps"):
-        data["crash_mode"] = "spot"
-    if data["portfolio_view_mode"] not in ("all", "spot", "derivatives"):
-        data["portfolio_view_mode"] = "all"
     if data["risk_profile"] not in RISK_PROFILES:
         data["risk_profile"] = "growth"
     if data["region"] not in ("eu", "intl"):
@@ -204,101 +188,45 @@ def mask_key(k: str | None) -> str | None:
 
 
 def kraken_credentials() -> dict[str, str | None]:
-    """Resolve read-only Kraken Spot & Futures credentials from local store or env."""
+    """Resolve Kraken Futures credentials from the local store or env."""
     load_dotenv(ROOT / ".env", override=True)
     local = _read_local_kraken_keys()
 
-    env_spot_key = (os.getenv("KRAKEN_SPOT_API_KEY") or os.getenv("KRAKEN_API_KEY") or "").strip()
-    env_spot_secret = (os.getenv("KRAKEN_SPOT_API_SECRET") or os.getenv("KRAKEN_API_SECRET") or "").strip()
-    env_fut_key = (os.getenv("KRAKEN_FUTURES_API_KEY") or os.getenv("KRAKEN_DERIVATIVES_API_KEY") or "").strip()
-    env_fut_secret = (os.getenv("KRAKEN_FUTURES_API_SECRET") or os.getenv("KRAKEN_DERIVATIVES_API_SECRET") or "").strip()
+    env_key = (os.getenv("KRAKEN_FUTURES_API_KEY") or os.getenv("KRAKEN_DERIVATIVES_API_KEY") or "").strip()
+    env_secret = (os.getenv("KRAKEN_FUTURES_API_SECRET") or os.getenv("KRAKEN_DERIVATIVES_API_SECRET") or "").strip()
+    loc_key = local.get("futures_key", "")
+    loc_secret = local.get("futures_secret", "")
 
-    loc_spot_key = local.get("spot_key", "")
-    loc_spot_secret = local.get("spot_secret", "")
-    loc_fut_key = local.get("futures_key", "")
-    loc_fut_secret = local.get("futures_secret", "")
-
-    if loc_spot_key and loc_spot_secret:
-        spot_key, spot_secret, spot_source = loc_spot_key, loc_spot_secret, "local"
-    elif env_spot_key and env_spot_secret:
-        spot_key, spot_secret, spot_source = env_spot_key, env_spot_secret, "env"
+    if loc_key and loc_secret:
+        key, secret, source = loc_key, loc_secret, "local"
+    elif env_key and env_secret:
+        key, secret, source = env_key, env_secret, "env"
     else:
-        spot_key = loc_spot_key or env_spot_key
-        spot_secret = loc_spot_secret or env_spot_secret
-        spot_source = "local" if (loc_spot_key or loc_spot_secret) else ("env" if (env_spot_key or env_spot_secret) else None)
+        key = loc_key or env_key
+        secret = loc_secret or env_secret
+        source = "local" if (loc_key or loc_secret) else ("env" if (env_key or env_secret) else None)
 
-    if loc_fut_key and loc_fut_secret:
-        fut_key, fut_secret, fut_source = loc_fut_key, loc_fut_secret, "local"
-    elif env_fut_key and env_fut_secret:
-        fut_key, fut_secret, fut_source = env_fut_key, env_fut_secret, "env"
-    else:
-        fut_key = loc_fut_key or env_fut_key
-        fut_secret = loc_fut_secret or env_fut_secret
-        fut_source = "local" if (loc_fut_key or loc_fut_secret) else ("env" if (env_fut_key or env_fut_secret) else None)
-
-    return {
-        "spot_key": spot_key,
-        "spot_secret": spot_secret,
-        "futures_key": fut_key,
-        "futures_secret": fut_secret,
-        "spot_source": spot_source,
-        "futures_source": fut_source,
-    }
+    return {"futures_key": key, "futures_secret": secret, "futures_source": source}
 
 
 def kraken_credentials_status() -> dict:
     """Public credential status with masked hints only — never exposes secrets."""
     c = kraken_credentials()
-    spot_ok = bool(c["spot_key"] and c["spot_secret"])
-    fut_ok = bool(c["futures_key"] and c["futures_secret"])
+    ok = bool(c["futures_key"] and c["futures_secret"])
     return {
-        "spot_configured": spot_ok,
-        "futures_configured": fut_ok,
-        "any_configured": spot_ok or fut_ok,
-        "spot_key_hint": mask_key(c["spot_key"]) if spot_ok else None,
-        "futures_key_hint": mask_key(c["futures_key"]) if fut_ok else None,
-        "spot_source": c["spot_source"] if spot_ok else None,
-        "futures_source": c["futures_source"] if fut_ok else None,
+        "futures_configured": ok,
+        "futures_key_hint": mask_key(c["futures_key"]) if ok else None,
+        "futures_source": c["futures_source"] if ok else None,
     }
 
 
-def save_kraken_credentials(
-    *,
-    spot_key: str | None = None,
-    spot_secret: str | None = None,
-    futures_key: str | None = None,
-    futures_secret: str | None = None,
-) -> dict:
-    """Persist read-only Kraken keys to gitignored local data/kraken_keys.json (0o600)."""
-    cur = _read_local_kraken_keys()
-    updates = {
-        "spot_key": spot_key,
-        "spot_secret": spot_secret,
-        "futures_key": futures_key,
-        "futures_secret": futures_secret,
-    }
-    for k, v in updates.items():
-        if v is not None and str(v).strip():
-            cur[k] = str(v).strip()
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    KRAKEN_KEYS_PATH.write_text(json.dumps(cur, indent=2))
-    try:
-        os.chmod(KRAKEN_KEYS_PATH, 0o600)
-    except OSError:
-        pass
-    return kraken_credentials_status()
+# Spot keys saved by earlier versions; dropped from the key file on the next save or clear.
+_LEGACY_SPOT_KEYS = ("spot_key", "spot_secret")
 
 
-def clear_kraken_credentials(venue: str = "all") -> dict:
-    """Remove locally saved Kraken credentials for 'spot', 'futures', or 'all'."""
-    cur = _read_local_kraken_keys()
-    v = (venue or "all").lower()
-    if v in ("spot", "all"):
-        cur.pop("spot_key", None)
-        cur.pop("spot_secret", None)
-    if v in ("futures", "derivatives", "all"):
-        cur.pop("futures_key", None)
-        cur.pop("futures_secret", None)
+def _write_local_kraken_keys(cur: dict[str, str]) -> None:
+    for k in _LEGACY_SPOT_KEYS:
+        cur.pop(k, None)
     if cur:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         KRAKEN_KEYS_PATH.write_text(json.dumps(cur, indent=2))
@@ -308,4 +236,22 @@ def clear_kraken_credentials(venue: str = "all") -> dict:
             pass
     elif KRAKEN_KEYS_PATH.exists():
         KRAKEN_KEYS_PATH.unlink()
+
+
+def save_kraken_credentials(*, futures_key: str | None = None, futures_secret: str | None = None) -> dict:
+    """Persist Kraken Futures keys to gitignored local data/kraken_keys.json (0o600)."""
+    cur = _read_local_kraken_keys()
+    for k, v in {"futures_key": futures_key, "futures_secret": futures_secret}.items():
+        if v is not None and str(v).strip():
+            cur[k] = str(v).strip()
+    _write_local_kraken_keys(cur)
+    return kraken_credentials_status()
+
+
+def clear_kraken_credentials() -> dict:
+    """Remove locally saved Kraken Futures credentials."""
+    cur = _read_local_kraken_keys()
+    cur.pop("futures_key", None)
+    cur.pop("futures_secret", None)
+    _write_local_kraken_keys(cur)
     return kraken_credentials_status()

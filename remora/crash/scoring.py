@@ -1,5 +1,8 @@
-"""6-Pillar Top-Down Crash Dip-Buying Quantitative Scoring Engine, Empirical Dip-Bounce
-Backtester, Crash Red-Flag NLP, and Deterministic Research Analyst."""
+"""Equity fundamentals scorer for the underlyings of Kraken stock and ETF perps.
+
+Six pillars (dislocation, quality, valuation, technicals, safety, liquidity/regime), an empirical
+dip-bounce backtester and crash red-flag NLP. The Perpetuals scan feeds its quality and valuation
+pillars into the perp score."""
 
 from __future__ import annotations
 
@@ -190,7 +193,7 @@ def compute_technicals(ohlc: dict[str, np.ndarray], spy_closes: np.ndarray | Non
 
 
 def backtest_dip_bounces(ohlc: dict[str, np.ndarray]) -> dict:
-    """Empirical spot dip-bounce study on the stock's own daily history.
+    """Empirical dip-bounce study on the stock's own daily history.
 
     Identifies past sharp dips (RSI14 <= 36 OR 5d return <= -1.6 * weekly_vol)
     spaced at least 5 trading days apart, and measures forward 5d, 10d, and 20d
@@ -291,7 +294,7 @@ def detect_crash_catalysts(underlying: str, news_items: list[dict], inst: dict) 
         red_flags.append({
             "label": "Leveraged ETF Volatility Decay",
             "penalty": 28.0,
-            "detail": "Daily-rebalanced leveraged ETF decays in VIX 35+ chop; unsuitable as core spot dip hold",
+            "detail": "Daily-rebalanced leveraged ETF decays in VIX 35+ chop; unsuitable as a core dip hold",
         })
     if "Crypto Proxy" in (inst.get("cohorts") or []):
         red_flags.append({
@@ -557,15 +560,10 @@ def score_ticker(
         p5 += 8.0
     p5 = round(_clip(p5), 1)
 
-    # --- Pillar 6: Kraken Spot Liquidity & Top-Down Regime Fit (0-100) ---
+    # --- Pillar 6: Kraken Liquidity & Top-Down Regime Fit (0-100) ---
     p6 = 60.0
-    trad = inst.get("tradability")
-    if trad == "online_24_7":
+    if inst.get("tradability") == "online_24_7":
         p6 += 20.0
-    elif trad == "spot_market_hours":
-        p6 += 10.0
-    elif trad == "convert_only":
-        p6 += 2.0
     else:
         p6 -= 15.0
 
@@ -582,14 +580,6 @@ def score_ticker(
         p6 += 10.0
     elif vol24 >= 25_000:
         p6 += 5.0
-
-    # Weekend basis check: penalize paying an excessive weekend premium on Kraken vs Friday close
-    basis = bundle.get("weekend_basis_pct")
-    if basis is not None:
-        if basis <= -0.5:
-            p6 += 6.0  # trading at a slight discount to Friday close
-        elif basis >= 2.0:
-            p6 -= 12.0  # expensive weekend premium; wait for market open
 
     # Top-down sector alignment
     sec_etf = summary.get("sector_etf")
@@ -691,7 +681,7 @@ def _classify_tier(score: float, tech: dict, pillars: dict, cat: dict, inst: dic
     if score >= 68.0 and pillars["quality"] >= 58.0 and pillars["safety"] >= 62.0 and meaningful_dip:
         return "strong_buy", "High-quality franchise caught in indiscriminate crash selling with strong valuation & bounce support"
     if score >= 58.0 and pillars["quality"] >= 48.0 and pillars["safety"] >= 52.0 and meaningful_dip:
-        return "accumulate", "Attractive crash dislocation with solid risk/reward for staggered 3-tranche spot entry"
+        return "accumulate", "Attractive crash dislocation with solid risk/reward"
     if meaningful_dip and pillars["dislocation"] >= 55.0 and score >= 48.0:
         return "speculative", "High-beta oversold bounce candidate with weaker balance sheet or macro sensitivity"
     if pillars["quality"] >= 62.0 and r1w > -5.0:
@@ -775,8 +765,6 @@ def _build_narrative(
         bears.append(f"Negative free cash flow ({fin['fcf_margin_pct']}% FCF margin) raises financing risk in tight markets")
     if tech.get("vs_sma200") is not None and tech["vs_sma200"] < -15:
         bears.append(f"Trading {tech['vs_sma200']:.1f}% below 200-day SMA; overhead supply may slow rebound")
-    if bundle.get("weekend_basis_pct") is not None and bundle["weekend_basis_pct"] >= 1.5:
-        bears.append(f"Kraken weekend xStock trades at +{bundle['weekend_basis_pct']:.2f}% premium to Friday close — use limit orders or wait for US open")
     bears.append("Near-term macro overhang: Goldman projects $28.6B–$80.6B further CTA selling & Dec 8–9 FOMC rate decision")
 
     headline = f"{tier_lbl}: {name} ({u}) — {archetype}"

@@ -274,24 +274,12 @@ def _diagnose_crash(benchmarks: dict, sectors: list[dict], vix: dict, treasury: 
 
     if vix_c >= 34 and spy_1w <= -6.0:
         phase = "Phase 2: Active Capitulation & Forced Systematic Selling"
-        stance = "Staggered Spot Entry (3-Tranche DCA, Keep 20-25% Cash Reserve)"
-        cash_reserve_pct = 0.25
-        tranche_weights = [0.35, 0.35, 0.30]
     elif vix_c >= 25 or spy_dd <= -10.0:
         phase = "Phase 2: High-Volatility Correction / Valuation Reset"
-        stance = "Selective Phased Accumulation in Quality Balance Sheets (Keep 15-20% Cash)"
-        cash_reserve_pct = 0.20
-        tranche_weights = [0.40, 0.35, 0.25]
     elif spy_dd <= -5.0:
         phase = "Phase 1: Pullback / Consolidation"
-        stance = "Measured Dip Accumulation in Dislocated Leaders (Keep 10% Cash)"
-        cash_reserve_pct = 0.10
-        tranche_weights = [0.50, 0.30, 0.20]
     else:
         phase = "Normal / Post-Bounce Stabilization"
-        stance = "Standard Spot Selection"
-        cash_reserve_pct = 0.05
-        tranche_weights = [0.50, 0.30, 0.20]
 
     # Credit check: is this a valuation reset or systemic credit crisis?
     hyg_dd = (benchmarks.get("HYG") or {}).get("dd_from_peak") or 0.0
@@ -315,7 +303,7 @@ def _diagnose_crash(benchmarks: dict, sectors: list[dict], vix: dict, treasury: 
         {
             "title": "Hawkish Fed (Chair Kevin Warsh) & Dec 8-9 FOMC",
             "severity": "high",
-            "impact": f"10Y Treasury at {y10:.2f}% (near 5% ceiling) with ~91% market odds of a +25 bps Dec hike after sticky CPI. Hold Tranche 3 dry powder for FOMC/CPI volatility.",
+            "impact": f"10Y Treasury at {y10:.2f}% (near 5% ceiling) with ~91% market odds of a +25 bps Dec hike after sticky CPI. Expect FOMC/CPI volatility.",
         },
         {
             "title": "CTA Systematic Forced Selling Overhang",
@@ -333,9 +321,6 @@ def _diagnose_crash(benchmarks: dict, sectors: list[dict], vix: dict, treasury: 
     return {
         "severity_score": severity,
         "phase": phase,
-        "stance": stance,
-        "cash_reserve_pct": cash_reserve_pct,
-        "tranche_weights": tranche_weights,
         "credit_verdict": credit_verdict,
         "sectors_down_1w": f"{down_sectors}/{len(sectors)}",
         "drivers": drivers,

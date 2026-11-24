@@ -196,9 +196,10 @@ def all_recs(limit: int = 500, strategy: str | None = None) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-# ---------- crash dip study persistence ----------
+# ---------- Perpetuals scan persistence ----------
+# Rows without a mode predate the Perpetuals scan and were spot xStocks scans ('spot').
 
-def create_crash_scan(scope: str = "core", mode: str = "spot") -> int:
+def create_crash_scan(scope: str = "all", mode: str = "perps") -> int:
     with _lock, _conn() as c:
         cur = c.execute(
             "INSERT INTO crash_scans(started_at, status, scope, mode) VALUES (?, 'running', ?, ?)",
@@ -215,7 +216,7 @@ def finish_crash_scan(scan_id: int, status: str, summary: dict, results: list[di
         )
 
 
-def get_crash_scan(scan_id: int | None = None, mode: str | None = None) -> dict | None:
+def get_crash_scan(scan_id: int | None = None, mode: str | None = "perps") -> dict | None:
     with _lock, _conn() as c:
         if scan_id is not None:
             r = c.execute("SELECT * FROM crash_scans WHERE id=?", (scan_id,)).fetchone()

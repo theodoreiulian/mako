@@ -1,5 +1,4 @@
-"""Deep equity data collector for Kraken xStocks & any US equity/ETF via Nasdaq API,
-Kraken Spot OHLC, and Google/Bing News."""
+"""Equity data for the underlyings of Kraken stock and ETF perps: Nasdaq API and Google/Bing News."""
 
 from __future__ import annotations
 
@@ -15,7 +14,6 @@ from ..analysis import sentiment
 from ..net import Fetcher, safe
 from ..sources import news as news_src
 from .macro import SECTOR_NAME_TO_ETF
-from .universe import XStockInstrument, fetch_kraken_spot_ohlc
 
 NASDAQ_API = "https://api.nasdaq.com/api"
 NQ_HDR = {"Accept": "application/json"}
@@ -570,95 +568,3 @@ async def fetch_equity_news(f: Fetcher, underlying: str, name: str | None, limit
         d["tags"] = sentiment.event_tags(txt)
         out.append(d)
     return out
-
-
-async def gather_ticker_bundle(
-    f: Fetcher,
-    inst: XStockInstrument,
-    *,
-    deep: bool = False,
-    fetch_news: bool = True,
-) -> dict:
-    """Collect full price, fundamental, analyst, Kraken spot, and news bundle for one ticker."""
-    errors: list[str] = []
-    ohlc: dict[str, np.ndarray] = {k: np.array([], dtype=float) for k in ("t", "o", "h", "l", "c", "v")}
-    dates: list[str] = []
-    assetclass = "etf" if inst.is_etf else "stocks"
-    price_source = "nasdaq"
-
-    if not inst.is_pre_ipo:
-        ohlc, dates, assetclass = await fetch_nasdaq_history(f, inst.nasdaq_symbol, inst.is_etf)
-
-    # Fallback to Kraken Spot OHLC for pre-IPO / newly listed (e.g., ANTx, SPCXx, SKHYx) or if Nasdaq returned empty.
-    if len(ohlc["c"]) < 5 and inst.pair:
-        k_ohlc = await fetch_kraken_spot_ohlc(f, inst.pair, interval=1440)
-        if len(k_ohlc["c"]) > len(ohlc["c"]):
-            ohlc = k_ohlc
-            dates = [datetime.fromtimestamp(t, timezone.utc).strftime("%m/%d/%Y") for t in k_ohlc["t"]]
-            price_source = "kraken_spot"
-
-    if len(ohlc["c"]) == 0:
-        errors.append("no daily price history")
-
-    summary: dict = {"name": inst.underlying, "sector": None, "industry": None}
-    financials: dict = {}
-    analysts: dict = {}
-
-    if not inst.is_pre_ipo:
-        is_etf_resolved = assetclass == "etf"
-        coros = [fetch_nasdaq_summary(f, inst.nasdaq_symbol, assetclass)]
-        if not is_etf_resolved:
-            coros.append(fetch_nasdaq_financials(f, inst.nasdaq_symbol))
-            coros.append(fetch_nasdaq_analysts(f, inst.nasdaq_symbol, deep=deep))
-            coros.append(fetch_nasdaq_screener_map(f))
-        res = await asyncio.gather(*coros)
-        summary = res[0] or summary
-        if not is_etf_resolved:
-            financials = res[1] or {}
-            analysts = res[2] or {}
-            screener = res[3] or {}
-            scr = screener.get(inst.nasdaq_symbol.upper()) or screener.get(inst.underlying.upper())
-            if scr:
-                if not summary.get("name") or summary.get("name") == inst.nasdaq_symbol:
-                    summary["name"] = scr["name"]
-                if not summary.get("market_cap") and scr.get("market_cap"):
-                    summary["market_cap"] = scr["market_cap"]
-                if not summary.get("sector") and scr.get("sector"):
-                    summary["sector"] = scr["sector"]
-                    summary["sector_etf"] = SECTOR_NAME_TO_ETF.get(scr["sector"], summary.get("sector_etf"))
-                if not summary.get("industry") and scr.get("industry"):
-                    summary["industry"] = scr["industry"]
-                if scr.get("country"):
-                    summary["country"] = scr["country"]
-                if not summary.get("last_sale") and scr.get("last_sale"):
-                    summary["last_sale"] = scr["last_sale"]
-        if is_etf_resolved:
-            inst.is_etf = True
-
-    news_items: list[dict] = []
-    if fetch_news:
-        news_items = await fetch_equity_news(f, inst.underlying, summary.get("name"), limit=15 if deep else 8)
-
-    # Compute weekend / live Kraken xStock tracking basis vs underlying Friday close
-    underlying_close = float(ohlc["c"][-1]) if len(ohlc["c"]) else (summary.get("last_sale") or summary.get("prev_close"))
-    weekend_basis_pct = None
-    if inst.kraken_mid and underlying_close and underlying_close > 0:
-        weekend_basis_pct = round((inst.kraken_mid / underlying_close - 1.0) * 100.0, 2)
-
-    return {
-        "underlying": inst.underlying,
-        "xstock": inst.base,
-        "pair": inst.pair,
-        "name": summary.get("name") or inst.underlying,
-        "inst": inst.to_dict(),
-        "price_source": price_source,
-        "underlying_close": round(underlying_close, 4) if underlying_close else None,
-        "weekend_basis_pct": weekend_basis_pct,
-        "_ohlc": ohlc,
-        "_dates": dates,
-        "summary": summary,
-        "financials": financials,
-        "analysts": analysts,
-        "news": news_items,
-        "errors": errors,
-    }

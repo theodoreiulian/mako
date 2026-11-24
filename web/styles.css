@@ -287,24 +287,18 @@ main { padding: 0 var(--gap) var(--gap); display: flex; flex-direction: column; 
 #trackView > h4 { margin: 0; padding-bottom: 0; font-weight: 400; border-radius: var(--r) var(--r) 0 0; }
 
 /* ---------- crash dips & research workbench ---------- */
-.stages-6 { grid-template-columns: repeat(6, 1fr); }
-.stages-7 { grid-template-columns: repeat(7, 1fr); }
+.stages-5 { grid-template-columns: repeat(5, 1fr); }
 .stages-8 { grid-template-columns: repeat(8, 1fr); }
 .crash-macro, .crash-workbench, .crash-compare { background: var(--panel); border-radius: var(--r); padding: 16px 20px; }
 .crash-portfolio:empty { display: none; }
 .crash-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 16px 28px; }
 .phase-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 6px; }
-.mode-switch { display: inline-flex; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px; gap: 2px; }
-.mode-switch button { background: none; border: 0; padding: 4px 10px; border-radius: 4px; color: var(--mute); font-size: 11.5px; font-weight: 500; }
-.mode-switch button.on { background: var(--panel-3); color: var(--text); }
-.mode-switch button:hover:not(.on) { color: var(--text); }
 .perp-badge { font-size: 11px; color: #93c5fd; background: color-mix(in oklch, var(--blue) 22%, var(--bg)); padding: 3px 7px; border-radius: 4px; font-weight: 500; }
 .sev-pill { font: 600 11.5px/1 var(--f); padding: 4px 8px; border-radius: 4px; background: var(--bg); }
 .sev-pill.down { color: var(--down); background: var(--down-bg); }
 .sev-pill.warn-t { color: var(--warn); background: color-mix(in oklch, var(--warn) 14%, var(--bg)); }
 .sev-pill.up { color: var(--up); background: var(--up-bg); }
 .phase-tag { font-size: 12px; color: var(--mute); font-weight: 500; }
-.spot-badge { font-size: 11px; color: var(--up); background: var(--up-bg); padding: 3px 7px; border-radius: 4px; font-weight: 500; }
 
 .crash-ctrl { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .cap-in { display: inline-flex; align-items: center; gap: 6px; background: var(--bg); border-radius: 6px; padding: 4px 8px; color: var(--mute); font-size: 12px; }
@@ -401,39 +395,16 @@ main { padding: 0 var(--gap) var(--gap); display: flex; flex-direction: column; 
 .p-track i.dn-bar { background: var(--down); }
 .p-val { text-align: right; font-weight: 500; }
 
-/* range bar */
-.rb-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
-.rb-head h4 { margin: 0; }
-.rb-track { position: relative; height: 8px; background: var(--bg); border-radius: 4px; margin: 10px 0 12px; }
-.rb-mk { position: absolute; top: 50%; width: 9px; height: 9px; border-radius: 50%; transform: translate(-50%, -50%); }
-.rb-lo, .rb-hi { width: 4px; height: 12px; border-radius: 2px; background: var(--faint); }
-.rb-tlo { background: var(--warn); }
-.rb-tmn { background: var(--up); width: 10px; height: 10px; }
-.rb-thi { background: color-mix(in oklch, var(--up) 55%, var(--bg)); }
-.rb-cur { background: var(--blue); width: 12px; height: 12px; border: 2px solid var(--text); z-index: 2; }
-.rb-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 11.5px; color: var(--mute); }
 
-/* spot 3-tranche ticket */
+/* ticket cards */
 .tk-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; }
 .tk-head h4 { margin: 0; }
-.tranches { display: flex; flex-direction: column; gap: 6px; }
-.tr-row { display: flex; justify-content: space-between; gap: 12px; padding: 7px 10px; background: var(--panel); border-radius: 5px; }
 .terms small { font-size: 11px; color: var(--mute); font-weight: 400; margin-left: 4px; }
 .bull-flags span { color: var(--up); background: var(--up-bg); }
 
 /* pills */
 .tier-pill { display: inline-block; font: 600 11px/1 var(--f); padding: 3px 7px; border-radius: 3px; text-transform: uppercase; letter-spacing: 0.02em; }
-.tier-pill.sb { color: var(--up); background: var(--up-bg); }
-.tier-pill.acc { color: #7dd3fc; background: color-mix(in oklch, var(--blue) 22%, var(--bg)); }
-.tier-pill.spec { color: var(--warn); background: color-mix(in oklch, var(--warn) 14%, var(--bg)); }
-.tier-pill.def { color: var(--mute); background: var(--panel-3); }
-.tier-pill.avd { color: var(--down); background: var(--down-bg); }
 
-.trad-pill { display: inline-block; font: 500 10.5px/1 var(--f); padding: 2px 5px; border-radius: 3px; margin-left: 4px; vertical-align: middle; }
-.trad-pill.t24 { color: var(--up); background: var(--up-bg); }
-.trad-pill.tbook { color: var(--mute); background: var(--panel-3); }
-.trad-pill.tconv { color: var(--warn); background: color-mix(in oklch, var(--warn) 12%, var(--bg)); }
-.trad-pill.tno { color: var(--faint); background: var(--bg); }
 
 .arch-pill { font-size: 11px; color: var(--mute); background: var(--bg); padding: 3px 7px; border-radius: 3px; }
 .basis-badge { font-size: 11px; color: var(--mute); background: var(--bg); padding: 3px 7px; border-radius: 3px; }
@@ -480,7 +451,7 @@ main { padding: 0 var(--gap) var(--gap); display: flex; flex-direction: column; 
 }
 @media (max-width: 1100px) {
   .panel, .wb-main-grid { grid-template-columns: 1fr; }
-  .stages, .stages-6, .stages-7, .stages-8 { grid-template-columns: repeat(3, 1fr); }
+  .stages, .stages-5, .stages-8 { grid-template-columns: repeat(3, 1fr); }
   .cols2, .cases { grid-template-columns: 1fr; }
   .views { margin-left: 0; }
   .pf-top { grid-template-columns: 1fr; }
@@ -726,7 +697,7 @@ main { padding: 0 var(--gap) var(--gap); display: flex; flex-direction: column; 
 .swap-list { display: flex; flex-direction: column; gap: 6px; }
 .swap-item { background: var(--bg); border-radius: 6px; padding: 7px 10px; }
 .swap-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; }
-#pfSpotSearch, #pfDerivSearch { background: var(--bg); border: 0; color: var(--text); border-radius: 6px; padding: 6px 10px; width: 150px; font: inherit; }
+#pfDerivSearch { background: var(--bg); border: 0; color: var(--text); border-radius: 6px; padding: 6px 10px; width: 150px; font: inherit; }
 
 .held-tag {
   display: inline-block; font: 600 10.5px/1 var(--f); padding: 2px 5px; border-radius: 3px; margin-left: 6px;

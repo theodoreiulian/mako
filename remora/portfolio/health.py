@@ -1,4 +1,4 @@
-"""Portfolio health scoring, hold/close/set-stop/rotate recommendations & Crash Dips replacement engine."""
+"""Perp position health scoring, hold/close/set-stop/rotate recommendations & Perpetuals-scan replacement engine."""
 
 from __future__ import annotations
 
@@ -17,290 +17,6 @@ def health_status_for(score: float) -> str:
     if score >= 38.0:
         return "at_risk"
     return "critical"
-
-
-def _spot_analysis_is_crypto(analysis: dict) -> bool:
-    return "crash_metrics" in analysis or "pos" in analysis or "plans" in analysis
-
-
-def evaluate_spot_position(
-    pos: dict[str, Any],
-    analysis: dict[str, Any] | None,
-    macro: dict[str, Any] | None,
-    portfolio_ctx: dict[str, Any],
-) -> dict[str, Any]:
-    """Compute Spot position health score, hold/close/trim/rotate recommendation, and rationale."""
-    atype = pos.get("asset_type", "crypto")
-    diag = (macro or {}).get("diagnosis") or {}
-    vix_close = ((macro or {}).get("vix") or {}).get("close") or 22.0
-    target_cash_pct = float(diag.get("cash_reserve_pct", 0.20)) * 100.0
-    cash_pct = float(portfolio_ctx.get("cash_pct") or 0.0)
-    weight = float(pos.get("weight_pct") or 0.0)
-    pnl_pct = pos.get("unrealized_pnl_pct")
-
-    if atype in ("fiat", "stablecoin"):
-        excess = cash_pct > target_cash_pct + 8.0 and (pos.get("value_eur") or 0.0) >= 50.0
-        action = "deploy_excess" if excess else "reserve"
-        action_label = "DEPLOY EXCESS" if excess else "CASH RESERVE"
-        score = 82.0 if excess else 92.0
-        reasons = [f"Zero volatility dry powder ({weight:.1f}% of Spot portfolio)."]
-        risks = []
-        if excess:
-            next_step = (
-                f"Spot dry powder is {cash_pct:.0f}% vs {target_cash_pct:.0f}% macro target — "
-                "consider deploying excess in staggered tranches into top Crash Dips Strong Buy candidates."
-            )
-            risks.append(f"Cash reserve exceeds macro regime target ({target_cash_pct:.0f}%) by {cash_pct - target_cash_pct:.0f}%.")
-        else:
-            next_step = f"Keep as crash buffer alongside {target_cash_pct:.0f}% macro dry-powder guideline."
-        return {
-            "health_score": score,
-            "health_status": "healthy",
-            "thesis_score": 90.0,
-            "execution_score": score,
-            "sub_scores": {"setup": 90.0, "safety": 98.0, "technical": 85.0, "portfolio_fit": score},
-            "action": action,
-            "action_label": action_label,
-            "urgency": "low",
-            "summary": next_step,
-            "reasons_to_hold": reasons,
-            "risks_and_warnings": risks,
-            "next_step": next_step,
-            "needs_replacement": False,
-        }
-
-    # Fallback when full Crash Dips / research analysis hasn't been run yet
-    if not analysis:
-        fit = 78.0
-        risks = []
-        if weight > 35.0:
-            fit -= 28.0
-            risks.append(f"High single-asset concentration ({weight:.1f}% of Spot portfolio).")
-        elif weight > 25.0:
-            fit -= 15.0
-            risks.append(f"Elevated single-asset weight ({weight:.1f}% of Spot portfolio).")
-        if pnl_pct is not None and pnl_pct < -20.0:
-            fit -= 12.0
-            risks.append(f"Sitting on {pnl_pct:.1f}% unrealized drawdown without a fresh thesis check.")
-        score = round(_clip(0.55 * 55.0 + 0.45 * fit), 1)
-        action = "trim" if weight >= 32.0 else "hold"
-        action_label = "TRIM / REBALANCE" if action == "trim" else "ANALYZE / HOLD"
-        return {
-            "health_score": score,
-            "health_status": health_status_for(score),
-            "thesis_score": 55.0,
-            "execution_score": round(_clip(fit), 1),
-            "sub_scores": {"setup": 55.0, "safety": 60.0, "technical": 55.0, "portfolio_fit": round(_clip(fit), 1)},
-            "action": action,
-            "action_label": action_label,
-            "urgency": "medium" if action == "trim" else "low",
-            "summary": "Live balance synced; click Analyze Portfolio to run full 6/7-pillar Crash Dips fundamentals & technical audit.",
-            "reasons_to_hold": ["Held on Spot with 0x leverage and zero liquidation risk."],
-            "risks_and_warnings": risks or ["Full Crash Dips analysis pending for this asset."],
-            "next_step": "Run Analyze Portfolio (or inspect in Crash Dips) to score hold vs replacement options.",
-            "needs_replacement": False,
-        }
-
-    is_crypto_model = _spot_analysis_is_crypto(analysis)
-    pillars = analysis.get("pillars") or {}
-    cat = analysis.get("catalysts") or {}
-    inst = analysis.get("inst") or {}
-    nar = analysis.get("narrative") or {}
-    red_flags = cat.get("red_flags") or []
-    bull_cues = cat.get("bull_cues") or []
-
-    setup_score = float(analysis.get("score") or 50.0)
-
-    if is_crypto_model:
-        # Crypto Spot held long-only
-        long_pen = float(cat.get("long_penalty") or 0.0)
-        long_bon = float(cat.get("long_bonus") or 0.0)
-        safety_score = _clip(85.0 - long_pen + long_bon * 0.5)
-        t_obj = pillars.get("technical") or {}
-        tech_score = float(t_obj.get("score") if isinstance(t_obj, dict) else 50.0)
-        cm = analysis.get("crash_metrics") or {}
-        rsi = cm.get("rsi_1d") or cm.get("rsi_4h")
-        dd = cm.get("dd_from_peak")
-        vs_sma200 = cm.get("vs_sma200_1d_pct")
-        tier = analysis.get("tier") or "watch"
-        upside_mean = None
-        is_impaired = long_pen >= 24.0
-        is_leveraged = False
-        sector = analysis.get("group") or "Crypto"
-        sp = None
-        bt = {}
-    else:
-        safety_score = float(pillars.get("safety") or 60.0)
-        tech_score = float(pillars.get("technical") or 50.0)
-        tech = analysis.get("tech") or {}
-        bt = analysis.get("dip_backtest") or {}
-        if (bt.get("win_20d") or 0) >= 0.60:
-            tech_score = _clip(tech_score + 5.0)
-        tier = analysis.get("tier") or "avoid"
-        vm = analysis.get("valuation_metrics") or {}
-        upside_mean = vm.get("upside_mean_pct")
-        is_impaired = bool(cat.get("has_structural_impairment"))
-        is_leveraged = bool(inst.get("is_leveraged"))
-        rsi = tech.get("rsi14")
-        dd = tech.get("dd_52w")
-        vs_sma200 = tech.get("vs_sma200")
-        if rsi is not None and rsi >= 72.0:
-            tech_score = _clip(tech_score - 12.0)
-        # Do not double-penalize healthy Crash Dips dip buys simply for trading >25% below 200-SMA
-        if vs_sma200 is not None and vs_sma200 < -25.0 and (is_impaired or tier not in ("strong_buy", "accumulate")):
-            tech_score = _clip(tech_score - 8.0)
-        sector = (analysis.get("summary") or {}).get("sector") or ("ETF" if inst.get("is_etf") else "Other")
-        sp = analysis.get("spot_plan")
-
-    if is_impaired:
-        safety_score = min(safety_score, 35.0)
-    if is_leveraged and vix_close >= 25.0:
-        safety_score = min(safety_score, 22.0)
-
-    # Sub-score 4: Portfolio Fit (concentration, drawdown trap, weekend basis, sector cap)
-    fit_score = 92.0
-    if weight > 40.0:
-        fit_score -= 32.0
-    elif weight > 25.0:
-        fit_score -= 18.0
-    elif weight > 18.0:
-        fit_score -= 8.0
-
-    sec_weight = float((portfolio_ctx.get("sector_weights") or {}).get(sector) or 0.0)
-    if sec_weight > 40.0 and sector not in ("Other", "ETF"):
-        fit_score -= 12.0
-
-    if pnl_pct is not None:
-        if pnl_pct <= -25.0 and setup_score < 54.0:
-            fit_score -= 14.0
-        elif pnl_pct >= 20.0 and rsi is not None and rsi >= 68.0:
-            fit_score -= 10.0
-
-    basis = analysis.get("weekend_basis_pct")
-    if basis is not None and basis >= 2.0:
-        fit_score -= 8.0
-    fit_score = _clip(fit_score)
-
-    health_score = round(
-        _clip(0.50 * setup_score + 0.25 * safety_score + 0.10 * tech_score + 0.15 * fit_score),
-        1,
-    )
-
-    # Explicit Hold / Close / Rotate / Trim / Hold & Add verdict
-    if (is_impaired and tier in ("avoid", "no_edge")) or (is_leveraged and vix_close >= 26.0) or health_score < 38.0:
-        action, action_label, urgency = "close", "CLOSE / EXIT", "critical"
-    elif health_score < 56.0 or (tier in ("avoid", "speculative", "no_edge") and setup_score < 55.0):
-        action, action_label, urgency = "rotate", "ROTATE / REPLACE", "high"
-    elif (
-        weight >= 30.0
-        or (rsi is not None and rsi >= 72.0 and (pnl_pct or 0.0) >= 15.0)
-        or (upside_mean is not None and upside_mean < -5.0)
-    ):
-        action, action_label, urgency = "trim", "TRIM / REBALANCE", "medium"
-    elif (
-        tier in ("strong_buy", "strong_trade")
-        and health_score >= 72.0
-        and weight <= 22.0
-        and not is_impaired
-    ):
-        action, action_label, urgency = "hold_add", "HOLD & ADD", "low"
-    else:
-        action, action_label, urgency = "hold", "HOLD", "low"
-
-    # Enforce Action-to-Status coherence
-    if action == "close":
-        health_score = min(health_score, 37.0)
-    elif action == "rotate":
-        health_score = min(health_score, 54.0)
-    elif action == "hold_add" and not is_impaired and weight <= 22.0 and setup_score >= 70.0:
-        health_score = max(health_score, 74.0)
-    health_score = round(_clip(health_score), 1)
-    status = health_status_for(health_score)
-
-    reasons: list[str] = []
-    risks: list[str] = []
-
-    if setup_score >= 68.0:
-        reasons.append(f"Strong Crash Dips composite score ({setup_score:.1f}/100, {tier.replace('_', ' ')}).")
-    elif setup_score >= 56.0:
-        reasons.append(f"Constructive Crash Dips score ({setup_score:.1f}/100).")
-    if upside_mean is not None and upside_mean >= 15.0:
-        reasons.append(f"Wall Street consensus implies {upside_mean:+.1f}% upside to mean target.")
-    if bt.get("win_20d") is not None and bt["win_20d"] >= 0.58:
-        reasons.append(f"Empirical 20d post-dip bounce win rate is {bt['win_20d'] * 100:.0f}% (med {bt.get('med_20d_pct', 0):+.1f}%).")
-    for pt in (nar.get("bull_points") or [])[:2]:
-        reasons.append(pt)
-    for bc in bull_cues[:1]:
-        reasons.append(f"{bc['label']}: {bc.get('detail', '')[:110]}")
-
-    for rf in red_flags[:3]:
-        risks.append(f"{rf['label']}: {rf.get('detail', '')[:110]}")
-    if weight > 25.0:
-        risks.append(f"Concentration risk: represents {weight:.1f}% of Spot portfolio (target ≤20–25%).")
-    if sec_weight > 40.0 and sector not in ("Other", "ETF"):
-        risks.append(f"Sector concentration: {sector} is {sec_weight:.1f}% of Spot portfolio (>40% cap).")
-    if upside_mean is not None and upside_mean < 0:
-        risks.append(f"Trading {abs(upside_mean):.1f}% above Wall Street mean price target.")
-    if not risks:
-        for pt in (nar.get("bear_points") or [])[:2]:
-            risks.append(pt)
-
-    if action == "close":
-        next_step = (
-            f"Exit on liquidity/rallies — {analysis.get('tier_reason') or 'structural/decay risks outweigh upside'}. "
-            "Review Crash Dips replacement candidates below."
-        )
-    elif action == "rotate":
-        next_step = (
-            f"Consider rotating into a higher-conviction Crash Dips candidate (current score {setup_score:.1f}/100, tier {tier.replace('_', ' ')})."
-        )
-    elif action == "trim":
-        next_step = (
-            f"Trim 25–40% to bring weight below 25% or lock gains (RSI {rsi if rsi is not None else 'n/a'}). "
-            "Redeploy trimmed proceeds into top unheld Crash Dips dips."
-        )
-    elif action == "hold_add" and sp:
-        t2 = (sp.get("tranches") or [None, None])[1]
-        t3 = (sp.get("tranches") or [None, None, None])[2]
-        lvl_txt = (
-            f"Stage resting dip-add bids near T2 ${t2['price']} / T3 ${t3['price']}; "
-            if (t2 and t3)
-            else ""
-        )
-        next_step = f"Hold core position. {lvl_txt}Recovery target ${sp.get('target')} (invalidation ref ${sp.get('invalidation')})."
-    elif sp:
-        next_step = f"Hold spot position with recovery target ${sp.get('target')} and invalidation reference ${sp.get('invalidation')}."
-    else:
-        next_step = "Hold position; monitor technicals and upcoming macro catalysts."
-
-    summary_txt = f"{action_label}: {pos['display']} scores {health_score:.0f}/100 health"
-    if dd is not None:
-        summary_txt += f" ({dd:.1f}% off peak"
-        if rsi is not None:
-            summary_txt += f", RSI {rsi:.1f}"
-        summary_txt += ")"
-    summary_txt += "."
-
-    return {
-        "health_score": health_score,
-        "health_status": status,
-        "thesis_score": round(_clip(setup_score), 1),
-        "execution_score": round(_clip(fit_score), 1),
-        "sub_scores": {
-            "setup": round(_clip(setup_score), 1),
-            "safety": round(_clip(safety_score), 1),
-            "technical": round(_clip(tech_score), 1),
-            "portfolio_fit": round(_clip(fit_score), 1),
-        },
-        "action": action,
-        "action_label": action_label,
-        "urgency": urgency,
-        "summary": summary_txt,
-        "reasons_to_hold": reasons[:4],
-        "risks_and_warnings": risks[:4],
-        "next_step": next_step,
-        "needs_replacement": action in ("close", "rotate"),
-    }
 
 
 def evaluate_deriv_position(
@@ -658,178 +374,6 @@ def evaluate_deriv_position(
 
 # ---------- Crash Dips Replacement Engine ----------
 
-def find_spot_replacements(
-    pos: dict[str, Any],
-    held_underlyings: set[str],
-    spot_scan_results: list[dict[str, Any]],
-    perp_scan_results: list[dict[str, Any]],
-    sector_weights: dict[str, float],
-    limit: int = 3,
-) -> list[dict[str, Any]]:
-    """Suggest stronger Spot replacements from Crash Dips Spot & Perps analyses."""
-    atype = pos.get("asset_type", "crypto")
-    if atype in ("fiat", "stablecoin"):
-        return []
-
-    cur_u = (pos.get("underlying") or pos.get("asset") or "").upper()
-    cur_score = float(((pos.get("analysis") or {}).get("score")) or 50.0)
-    cur_sector = (((pos.get("analysis") or {}).get("summary") or {}).get("sector")) or ""
-    cur_sec_wt = float(sector_weights.get(cur_sector, 0.0))
-
-    cands: list[tuple[float, dict[str, Any]]] = []
-
-    if atype == "xstock":
-        for item in spot_scan_results or []:
-            u = (item.get("underlying") or "").upper()
-            if not u or u == cur_u or u in held_underlyings:
-                continue
-            tier = item.get("tier")
-            inst = item.get("inst") or {}
-            if tier not in ("strong_buy", "accumulate") or inst.get("tradability") == "not_on_kraken":
-                continue
-            if (item.get("catalysts") or {}).get("has_structural_impairment"):
-                continue
-
-            sc = float(item.get("score") or 0.0)
-            cand_sec = (item.get("summary") or {}).get("sector") or "Other"
-            cand_sec_wt = float(sector_weights.get(cand_sec, 0.0))
-            sp = item.get("spot_plan") or {}
-            bt = item.get("dip_backtest") or {}
-            vm = item.get("valuation_metrics") or {}
-
-            rank_score = sc + (sc - cur_score) * 0.5
-            if cand_sec == cur_sector and cur_sec_wt <= 40.0:
-                match_type = "Same-Sector Upgrade"
-                rank_score += 8.0
-            elif cur_sec_wt > 40.0 and cand_sec != cur_sector and cand_sec_wt < 25.0:
-                match_type = "Diversification Upgrade"
-                rank_score += 10.0
-            elif cand_sec_wt < 25.0:
-                match_type = "Quality Crash Dip"
-                rank_score += 4.0
-            else:
-                match_type = "Crash Dips Top Pick"
-
-            if inst.get("tradability") == "online_24_7":
-                rank_score += 4.0
-            if (sp.get("ev_pct") or 0) > 0:
-                rank_score += min(6.0, sp["ev_pct"] * 0.5)
-
-            rationale = (
-                f"{item.get('archetype') or 'Quality Dip'} · Dip Score {sc:.0f}/100 "
-                f"({sc - cur_score:+.0f} vs {cur_u})"
-            )
-            if vm.get("upside_mean_pct") is not None:
-                rationale += f" · Street upside {vm['upside_mean_pct']:+.1f}%"
-            if bt.get("win_20d") is not None:
-                rationale += f" · 20d bounce {bt['win_20d'] * 100:.0f}%"
-
-            cands.append((
-                rank_score,
-                {
-                    "symbol": item.get("xstock") or u,
-                    "xstock": item.get("xstock"),
-                    "underlying": u,
-                    "name": item.get("name") or u,
-                    "mode": "spot",
-                    "tier": tier,
-                    "score": round(sc, 1),
-                    "score_delta": round(sc - cur_score, 1),
-                    "match_type": match_type,
-                    "sector": cand_sec,
-                    "tradability": inst.get("tradability"),
-                    "price": (item.get("tech") or {}).get("price") or inst.get("kraken_mid"),
-                    "upside_pct": sp.get("upside_pct") or vm.get("upside_mean_pct"),
-                    "ev_pct": sp.get("ev_pct"),
-                    "bounce_20d": round(bt["win_20d"] * 100.0, 0) if bt.get("win_20d") is not None else None,
-                    "rationale": rationale,
-                },
-            ))
-    else:
-        # Crypto / commodity spot replacement from Perps Crash Dips LONG leaders
-        for item in perp_scan_results or []:
-            if item.get("effective_asset_class") != "crypto":
-                continue
-            disp = (item.get("display") or "").upper()
-            if not disp or disp == cur_u or disp in held_underlyings:
-                continue
-            if item.get("tier") not in ("strong_trade", "tactical_trade", "watch"):
-                continue
-            if item.get("best_side") != "long":
-                continue
-            if ((item.get("catalysts") or {}).get("long_penalty") or 0) >= 24.0:
-                continue
-
-            sc = float(item.get("score") or 0.0)
-            lp = (item.get("plans") or {}).get("long") or {}
-            cm = item.get("crash_metrics") or {}
-            cg = item.get("cg") or {}
-            rank_score = sc + (sc - cur_score) * 0.4 + ((lp.get("expected_r") or 0) * 35.0)
-            if (cg.get("rank") or 999) <= 20:
-                rank_score += 8.0
-
-            rationale = f"{item.get('archetype') or 'Crypto Long'} · Score {sc:.0f}/100"
-            if cg.get("rank"):
-                rationale += f" · MCap #{cg['rank']}"
-            if cm.get("ret_7d") is not None:
-                rationale += f" · 7d {cm['ret_7d']:+.1f}%"
-
-            cands.append((
-                rank_score,
-                {
-                    "symbol": item.get("symbol"),
-                    "xstock": disp,
-                    "underlying": disp,
-                    "name": item.get("name") or disp,
-                    "mode": "perps",
-                    "tier": item.get("tier"),
-                    "score": round(sc, 1),
-                    "score_delta": round(sc - cur_score, 1),
-                    "match_type": "Crypto Quality Long",
-                    "sector": item.get("group") or "Crypto",
-                    "price": cm.get("price"),
-                    "upside_pct": lp.get("target_pct"),
-                    "ev_pct": round((lp.get("expected_r") or 0) * 10.0, 1),
-                    "bounce_20d": round(lp["p_green"] * 100.0, 0) if lp.get("p_green") is not None else None,
-                    "rationale": rationale,
-                },
-            ))
-
-        # Also offer top Spot xStocks quality dips as cross-asset diversification upgrades
-        if len(cands) < limit:
-            for item in (spot_scan_results or [])[:8]:
-                u = (item.get("underlying") or "").upper()
-                if not u or u in held_underlyings or item.get("tier") != "strong_buy":
-                    continue
-                if (item.get("inst") or {}).get("tradability") == "not_on_kraken":
-                    continue
-                sc = float(item.get("score") or 0.0)
-                sp = item.get("spot_plan") or {}
-                cands.append((
-                    sc - 4.0,
-                    {
-                        "symbol": item.get("xstock") or u,
-                        "xstock": item.get("xstock"),
-                        "underlying": u,
-                        "name": item.get("name") or u,
-                        "mode": "spot",
-                        "tier": item.get("tier"),
-                        "score": round(sc, 1),
-                        "score_delta": round(sc - cur_score, 1),
-                        "match_type": "Cross-Asset Equity Dip",
-                        "sector": (item.get("summary") or {}).get("sector") or "Equity",
-                        "price": (item.get("tech") or {}).get("price"),
-                        "upside_pct": sp.get("upside_pct"),
-                        "ev_pct": sp.get("ev_pct"),
-                        "bounce_20d": None,
-                        "rationale": f"Spot xStock Strong Buy ({sc:.0f}/100) · Target +{sp.get('upside_pct', 0):.1f}%",
-                    },
-                ))
-
-    cands.sort(key=lambda x: -x[0])
-    return [c[1] for c in cands[:limit]]
-
-
 def find_deriv_replacements(
     pos: dict[str, Any],
     open_perp_symbols: set[str],
@@ -906,50 +450,28 @@ def find_deriv_replacements(
 # ---------- Portfolio-Level Health Audit ----------
 
 def summarize_portfolio_health(
-    spot_data: dict[str, Any] | None,
     deriv_data: dict[str, Any] | None,
     macro: dict[str, Any] | None,
-    spot_scan_results: list[dict[str, Any]],
     perp_scan_results: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Compute portfolio-wide health score, concentration/risk alerts, top swaps & idle cash ideas."""
-    spot_pos = (spot_data or {}).get("positions") or []
-    spot_sum = (spot_data or {}).get("summary") or {}
+    """Compute account-wide health score, margin/stop/beta alerts and top replacement swaps."""
     deriv_pos = (deriv_data or {}).get("positions") or []
     deriv_acct = (deriv_data or {}).get("account") or {}
 
-    # Weighted Spot health
-    spot_val = float(spot_sum.get("total_value_eur") or 0.0)
-    spot_w_sum = sum((p.get("value_eur") or 0.0) * ((p.get("health") or {}).get("health_score") or 70.0) for p in spot_pos)
-    spot_health = round(spot_w_sum / spot_val, 1) if spot_val > 0 else None
-
-    # Weighted Derivatives health
+    # Notional-weighted position health
     deriv_notional = sum(p.get("notional_eur") or 0.0 for p in deriv_pos)
-    deriv_eq = float(deriv_acct.get("margin_equity_eur") or 0.0)
     if deriv_pos and deriv_notional > 0:
-        deriv_health = round(
+        overall_health = round(
             sum((p.get("notional_eur") or 0.0) * ((p.get("health") or {}).get("health_score") or 60.0) for p in deriv_pos)
             / deriv_notional,
             1,
         )
     elif (deriv_data or {}).get("connected"):
-        deriv_health = 90.0  # flat with collateral ready
-    else:
-        deriv_health = None
-
-    # Combined total health
-    if spot_health is not None and deriv_health is not None:
-        tot_wt = max(spot_val, 1.0) + max(deriv_eq, 1.0)
-        overall_health = round((spot_health * max(spot_val, 1.0) + deriv_health * max(deriv_eq, 1.0)) / tot_wt, 1)
-    elif spot_health is not None:
-        overall_health = spot_health
-    elif deriv_health is not None:
-        overall_health = deriv_health
+        overall_health = 90.0  # flat with collateral ready
     else:
         overall_health = 0.0
 
     # Action counts
-    all_positions = [p for p in spot_pos if p.get("asset_type") not in ("fiat", "stablecoin")] + deriv_pos
     counts = {
         "hold": 0,
         "hold_add": 0,
@@ -958,7 +480,7 @@ def summarize_portfolio_health(
         "set_stop": 0,
         "missing_stops": sum(1 for p in deriv_pos if not p.get("has_stop_loss")),
     }
-    for p in all_positions:
+    for p in deriv_pos:
         act = (p.get("health") or {}).get("action") or "hold"
         if act == "hold":
             counts["hold"] += 1
@@ -971,22 +493,7 @@ def summarize_portfolio_health(
         elif act in ("close", "rotate", "close_rotate"):
             counts["close_rotate"] += 1
 
-    # Sector breakdown across Spot holdings
-    sector_vals: dict[str, float] = {}
-    for p in spot_pos:
-        if p.get("asset_type") in ("fiat", "stablecoin"):
-            sec = "Cash / Stablecoins"
-        elif p.get("asset_type") in ("crypto", "commodity"):
-            sec = "Crypto & Gold"
-        else:
-            sec = ((p.get("analysis") or {}).get("summary") or {}).get("sector") or "Equities / ETFs"
-        sector_vals[sec] = sector_vals.get(sec, 0.0) + (p.get("value_eur") or 0.0)
-    sector_breakdown = [
-        {"sector": k, "value_eur": round(v, 2), "weight_pct": round(v / spot_val * 100.0, 1) if spot_val > 0 else 0.0}
-        for k, v in sorted(sector_vals.items(), key=lambda kv: -kv[1])
-    ]
-
-    # Portfolio-wide risk alerts
+    # Account-wide risk alerts
     alerts: list[dict[str, str]] = []
     if counts["missing_stops"] > 0:
         syms = ", ".join(p["display"] for p in deriv_pos if not p.get("has_stop_loss"))
@@ -1026,102 +533,34 @@ def summarize_portfolio_health(
                 "venue": "derivatives",
                 "symbol": "BETA",
                 "title": f"All {len(deriv_pos)} open perpetuals are {sd_lbl}",
-                "detail": "Book carries unhedged directional beta; consider a Crash Dips opposite-side hedge.",
+                "detail": "Book carries unhedged directional beta; consider an opposite-side hedge from the Perpetuals scan.",
             })
 
-    for sb in sector_breakdown:
-        if sb["sector"] not in ("Cash / Stablecoins", "Crypto & Gold") and sb["weight_pct"] > 40.0:
-            alerts.append({
-                "severity": "high",
-                "venue": "spot",
-                "symbol": sb["sector"],
-                "title": f"Sector concentration: {sb['sector']} is {sb['weight_pct']:.0f}% of Spot (>40% cap)",
-                "detail": "Consider rotating weaker holdings in this sector into uncorrelated Crash Dips opportunities.",
-            })
-
-    for p in spot_pos:
-        if p.get("asset_type") not in ("fiat", "stablecoin") and (p.get("weight_pct") or 0) >= 30.0:
-            alerts.append({
-                "severity": "medium",
-                "venue": "spot",
-                "symbol": p["display"],
-                "title": f"Single-position concentration: {p['display']} is {p['weight_pct']:.1f}% of Spot",
-                "detail": "Size exceeds 25% guideline; trim on strength or diversify.",
-            })
-
-    diag = (macro or {}).get("diagnosis") or {}
-    target_cash_pct = float(diag.get("cash_reserve_pct", 0.20)) * 100.0
-    spot_cash_pct = float(spot_sum.get("cash_pct") or 0.0)
-    spot_cash_eur = float(spot_sum.get("cash_value_eur") or 0.0)
-    if (spot_data or {}).get("connected") and spot_val >= 50.0 and spot_cash_pct < max(5.0, target_cash_pct - 10.0):
-        alerts.append({
-            "severity": "medium",
-            "venue": "spot",
-            "symbol": "CASH",
-            "title": f"Low dry powder ({spot_cash_pct:.0f}% cash vs {target_cash_pct:.0f}% macro target)",
-            "detail": "Keep extra cash reserve for staggered T2/T3 dip buying during CTA/FOMC volatility.",
-        })
-
-    # Top Crash Dips Replacement Swaps across both venues
+    # Top replacement swaps from the Perpetuals scan
     top_swaps: list[dict[str, Any]] = []
-    for p in all_positions:
+    for p in deriv_pos:
         h = p.get("health") or {}
         reps = p.get("replacements") or []
         if not reps:
             continue
         if h.get("action") in ("close", "rotate", "close_rotate") or (h.get("health_score") or 100) < 62.0:
-            best_rep = reps[0]
             top_swaps.append({
-                "venue": p.get("venue"),
-                "current_symbol": p.get("symbol") or p.get("asset"),
+                "venue": "derivatives",
+                "current_symbol": p.get("symbol"),
                 "current_display": p.get("display"),
                 "current_side": p.get("side"),
                 "current_health": h.get("health_score"),
                 "current_action": h.get("action_label"),
-                "current_value_eur": p.get("value_eur") or p.get("notional_eur") or 0.0,
-                "replacement": best_rep,
+                "current_value_eur": p.get("notional_eur") or 0.0,
+                "replacement": reps[0],
             })
     top_swaps.sort(key=lambda s: (s.get("current_health") or 100.0))
 
-    # Idle Cash Deployment Ideas when dry powder exceeds macro regime reserve
-    idle_cash_ideas: list[dict[str, Any]] = []
-    excess_cash_eur = max(0.0, spot_cash_eur - spot_val * (target_cash_pct / 100.0))
-    if spot_cash_pct > target_cash_pct + 5.0 and excess_cash_eur >= 40.0 and spot_scan_results:
-        held_u = {(p.get("underlying") or p.get("asset") or "").upper() for p in spot_pos}
-        top_buys = [
-            it for it in spot_scan_results
-            if it.get("tier") in ("strong_buy", "accumulate")
-            and (it.get("inst") or {}).get("tradability") != "not_on_kraken"
-            and (it.get("underlying") or "").upper() not in held_u
-            and not (it.get("catalysts") or {}).get("has_structural_impairment")
-        ][:3]
-        if top_buys:
-            per_pick = round(excess_cash_eur / len(top_buys), 2)
-            for it in top_buys:
-                sp = it.get("spot_plan") or {}
-                idle_cash_ideas.append({
-                    "underlying": it.get("underlying"),
-                    "xstock": it.get("xstock"),
-                    "name": it.get("name"),
-                    "tier": it.get("tier"),
-                    "score": it.get("score"),
-                    "suggested_eur": per_pick,
-                    "entry_now": sp.get("entry_now"),
-                    "target": sp.get("target"),
-                    "upside_pct": sp.get("upside_pct"),
-                    "ev_pct": sp.get("ev_pct"),
-                })
-
     return {
         "overall_health_score": overall_health,
-        "overall_health_status": health_status_for(overall_health) if (spot_pos or deriv_pos) else "healthy",
-        "spot_health_score": spot_health,
-        "deriv_health_score": deriv_health,
+        "overall_health_status": health_status_for(overall_health) if deriv_pos else "healthy",
+        "deriv_health_score": overall_health if (deriv_data or {}).get("connected") else None,
         "action_counts": counts,
-        "sector_breakdown": sector_breakdown,
         "alerts": alerts,
         "top_swaps": top_swaps[:5],
-        "idle_cash_ideas": idle_cash_ideas,
-        "excess_cash_eur": round(excess_cash_eur, 2),
-        "target_cash_pct": round(target_cash_pct, 0),
     }

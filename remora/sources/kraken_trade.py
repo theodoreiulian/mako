@@ -1,4 +1,4 @@
-"""Kraken Pro Trade Execution & Risk Impact Engine (Spot + Derivatives).
+"""Kraken Futures (Derivatives) trade execution & risk impact engine.
 
 Strictly order-execution only (send/edit/cancel orders + contract leverage preferences).
 NEVER implements withdrawal, deposit, or transfer endpoints.
@@ -363,124 +363,6 @@ class KrakenFuturesTradeClient:
         return await self._request_private("PUT", "/derivatives/api/v3/leveragepreferences", params)
 
 
-# ---------- Kraken Spot Write Client ----------
-
-class KrakenSpotTradeClient:
-    """Order placement & cancellation for Kraken Spot / Pro (including tokenized_asset xStocks)."""
-
-    def __init__(self, fetcher: Fetcher, api_key: str, api_secret: str):
-        self.f = fetcher
-        self.api_key = (api_key or "").strip()
-        self.api_secret = (api_secret or "").strip()
-
-    async def _post_private(self, uri_path: str, params: dict[str, Any]) -> dict[str, Any]:
-        if not self.api_key or not self.api_secret:
-            raise KrakenTradeError("Kraken Spot API key and secret are required")
-
-        for attempt in range(2):
-            async with ka._spot_lock:
-                body = {k: str(v) for k, v in params.items() if v is not None}
-                body["nonce"] = ka._next_spot_nonce()
-                try:
-                    sig, postdata = ka.sign_spot(uri_path, body, self.api_secret)
-                except ka.KrakenAuthError as exc:
-                    raise KrakenTradeError(str(exc), permission_error=True) from exc
-                headers = {
-                    "API-Key": self.api_key,
-                    "API-Sign": sig,
-                    "Content-Type": "application/x-www-form-urlencoded",
-                    "User-Agent": "Remora Portfolio Trade",
-                }
-                try:
-                    js = await self.f.post_form(
-                        f"{ka.SPOT_BASE}{uri_path}",
-                        postdata,
-                        headers=headers,
-                        retries=0,
-                        timeout=20.0,
-                    )
-                except FetchError as exc:
-                    msg = str(exc)
-                    if "401" in msg or "403" in msg or _is_permission_err(msg):
-                        raise KrakenTradeError(f"Kraken Spot auth error: {msg}", permission_error=True) from exc
-                    if attempt == 0:
-                        await asyncio.sleep(0.35)
-                        continue
-                    raise KrakenTradeError(f"Kraken Spot order request failed: {msg}") from exc
-
-            errs = (js or {}).get("error") or []
-            if errs:
-                joined = "; ".join(str(e) for e in errs)
-                if "Invalid nonce" in joined and attempt == 0:
-                    await asyncio.sleep(0.15)
-                    continue
-                raise KrakenTradeError(joined, permission_error=_is_permission_err(joined))
-            return (js or {}).get("result") or {}
-
-        raise KrakenTradeError("Kraken Spot order request failed after nonce retry")
-
-    async def add_order(
-        self,
-        *,
-        pair: str,
-        side: str,
-        order_type: str,
-        volume: float,
-        price: float | None = None,
-        price2: float | None = None,
-        asset_class: str | None = None,
-        dry_run: bool = False,
-    ) -> dict[str, Any]:
-        """POST /0/private/AddOrder."""
-        if dry_run:
-            return {
-                "status": "dry_run",
-                "order_id": f"dry-spot-{int(time.time() * 1000)}",
-                "pair": pair,
-                "side": side,
-                "order_type": order_type,
-                "volume": volume,
-                "price": price,
-                "price2": price2,
-                "asset_class": asset_class,
-            }
-
-        params: dict[str, Any] = {
-            "pair": pair,
-            "type": side,
-            "ordertype": order_type,
-            "volume": fmt_num(volume),
-        }
-        if price is not None:
-            params["price"] = fmt_num(price)
-        if price2 is not None:
-            params["price2"] = fmt_num(price2)
-        if asset_class == "tokenized_asset":
-            params["asset_class"] = "tokenized_asset"
-
-        res = await self._post_private("/0/private/AddOrder", params)
-        txids = res.get("txid") or []
-        return {
-            "status": "placed",
-            "order_id": txids[0] if txids else "",
-            "descr": (res.get("descr") or {}).get("order") or "",
-            "pair": pair,
-            "side": side,
-            "order_type": order_type,
-            "volume": volume,
-            "price": price,
-        }
-
-    async def cancel_order(self, txid: str, *, dry_run: bool = False) -> dict[str, Any]:
-        """POST /0/private/CancelOrder."""
-        if dry_run:
-            return {"status": "dry_run_cancelled", "order_id": txid}
-        res = await self._post_private("/0/private/CancelOrder", {"txid": txid})
-        return {"status": "cancelled", "order_id": txid, "count": res.get("count", 1)}
-
-
-# ---------- High-Level Action Orchestrators ----------
-
 async def _get_perp_spec(f: Fetcher, symbol: str, region: str) -> tuple[float, float]:
     """Return (tick_size, min_qty) for a Kraken perpetual symbol."""
     try:
@@ -738,213 +620,37 @@ async def execute_deriv_open(
     return {"ok": True, "dry_run": dry_run, "orders": orders}
 
 
-async def execute_spot_protect(
-    f: Fetcher,
-    creds: dict[str, str | None],
-    settings: Settings,
-    *,
-    pair: str,
-    asset_class: str | None,
-    qty: float,
-    live_price: float,
-    stop_loss: float | None = None,
-    take_profit: float | None = None,
-    sl_pct_split: float = 100.0,
-    tp_pct_split: float = 100.0,
-    replace_existing: bool = True,
-    existing_orders: list[dict[str, Any]] | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Place Spot stop-loss and/or take-profit sell order(s)."""
-    if not pair:
-        raise KrakenTradeError(
-            "This xStock is Convert-only on Kraken (no public Spot order book pair); manage via Kraken Convert."
-        )
-    if stop_loss is None and take_profit is None:
-        raise KrakenTradeError("Specify a stop-loss price, a take-profit price, or both")
-
-    validate_sl_tp("long", live_price, stop_loss, take_profit)
-    if stop_loss is not None and take_profit is not None and (sl_pct_split + tp_pct_split) > 100.01:
-        raise KrakenTradeError(
-            f"Kraken Spot locks funds per order: SL split ({sl_pct_split:.0f}%) + TP split ({tp_pct_split:.0f}%) cannot exceed 100%"
-        )
-
-    client = KrakenSpotTradeClient(f, creds.get("spot_key") or "", creds.get("spot_secret") or "")
-    cancelled: list[dict[str, Any]] = []
-    if replace_existing and existing_orders:
-        for ord_o in existing_orders:
-            oid = ord_o.get("order_id")
-            if oid and ord_o.get("side") == "sell":
-                try:
-                    c_res = await client.cancel_order(str(oid), dry_run=dry_run)
-                    cancelled.append(c_res)
-                    storage.log_order(
-                        venue="spot", symbol=pair, action="cancel_replaced", side="sell",
-                        order_type=str(ord_o.get("order_type") or "order"), size=ord_o.get("vol") or 0,
-                        price=ord_o.get("price"), stop_price=None, status=c_res["status"],
-                        order_id=str(oid), dry_run=dry_run,
-                    )
-                except KrakenTradeError:
-                    pass
-
-    placed: list[dict[str, Any]] = []
-    if stop_loss is not None:
-        sl_vol = round(qty * max(1.0, min(100.0, sl_pct_split)) / 100.0, 6)
-        sl_px = round(float(stop_loss), 4)
-        res_sl = await client.add_order(
-            pair=pair, side="sell", order_type="stop-loss", volume=sl_vol,
-            price=sl_px, asset_class=asset_class, dry_run=dry_run,
-        )
-        placed.append({"kind": "stop_loss", **res_sl})
-        storage.log_order(
-            venue="spot", symbol=pair, action="set_stop_loss", side="sell",
-            order_type="stop-loss", size=sl_vol, price=sl_px, stop_price=sl_px,
-            status=res_sl["status"], order_id=res_sl.get("order_id"), dry_run=dry_run,
-            detail=f"Spot SL @ {sl_px}",
-        )
-
-    if take_profit is not None:
-        tp_vol = round(qty * max(1.0, min(100.0, tp_pct_split)) / 100.0, 6)
-        tp_px = round(float(take_profit), 4)
-        res_tp = await client.add_order(
-            pair=pair, side="sell", order_type="limit", volume=tp_vol,
-            price=tp_px, asset_class=asset_class, dry_run=dry_run,
-        )
-        placed.append({"kind": "take_profit", **res_tp})
-        storage.log_order(
-            venue="spot", symbol=pair, action="set_take_profit", side="sell",
-            order_type="limit", size=tp_vol, price=tp_px, stop_price=None,
-            status=res_tp["status"], order_id=res_tp.get("order_id"), dry_run=dry_run,
-            detail=f"Spot TP limit @ {tp_px}",
-        )
-
-    return {"ok": True, "dry_run": dry_run, "orders": placed, "cancelled": cancelled}
-
-
-async def execute_spot_order(
-    f: Fetcher,
-    creds: dict[str, str | None],
-    settings: Settings,
-    *,
-    pair: str,
-    asset_class: str | None,
-    side: str,
-    order_type: str = "limit",
-    volume: float | None = None,
-    price: float | None = None,
-    tranches: list[dict[str, Any]] | None = None,
-    eurusd: float = 1.08,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Place a single Spot order (buy/sell market/limit) or multi-tranche staggered DCA buy limits."""
-    if not pair:
-        raise KrakenTradeError(
-            "No Spot order-book pair available (Convert-only xStock); purchase directly via Kraken Convert."
-        )
-    client = KrakenSpotTradeClient(f, creds.get("spot_key") or "", creds.get("spot_secret") or "")
-    placed: list[dict[str, Any]] = []
-
-    if tranches:
-        for tr in tranches:
-            t_px = round(float(tr["price"]), 4)
-            t_eur = float(tr.get("eur") or 0.0)
-            t_vol = float(tr["volume"]) if tr.get("volume") else round((t_eur * eurusd) / max(1e-9, t_px), 6)
-            if t_vol <= 0 or t_px <= 0:
-                continue
-            res = await client.add_order(
-                pair=pair, side="buy", order_type="limit", volume=t_vol,
-                price=t_px, asset_class=asset_class, dry_run=dry_run,
-            )
-            placed.append({"kind": tr.get("label") or "tranche", **res})
-            storage.log_order(
-                venue="spot", symbol=pair, action="buy_tranche", side="buy",
-                order_type="limit", size=t_vol, price=t_px, stop_price=None,
-                status=res["status"], order_id=res.get("order_id"), dry_run=dry_run,
-                detail=str(tr.get("label") or f"Buy @ {t_px}"),
-            )
-        if not placed:
-            raise KrakenTradeError("No valid tranches with positive size/price provided")
-        return {"ok": True, "dry_run": dry_run, "orders": placed}
-
-    vol = float(volume or 0.0)
-    if vol <= 0:
-        raise KrakenTradeError("Spot volume must be positive")
-    px = round(float(price), 4) if (order_type == "limit" and price) else None
-    if order_type == "limit" and not px:
-        raise KrakenTradeError("Limit price is required for a limit order")
-
-    res = await client.add_order(
-        pair=pair, side=side, order_type=order_type, volume=round(vol, 6),
-        price=px, asset_class=asset_class, dry_run=dry_run,
-    )
-    placed.append({"kind": side, **res})
-    storage.log_order(
-        venue="spot", symbol=pair, action=f"spot_{side}", side=side,
-        order_type=order_type, size=vol, price=px, stop_price=None,
-        status=res["status"], order_id=res.get("order_id"), dry_run=dry_run,
-        detail=f"Spot {side.upper()} {vol:.4f} @ {px or 'MKT'}",
-    )
-    return {"ok": True, "dry_run": dry_run, "orders": placed}
-
-
 async def execute_swap(
     f: Fetcher,
     creds: dict[str, str | None],
     settings: Settings,
     *,
-    venue: str,
     close_spec: dict[str, Any],
     open_spec: dict[str, Any],
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Close/sell weak holding and immediately open/buy its Crash Dips replacement."""
-    if venue == "derivatives":
-        c_res = await execute_deriv_close(
-            f, creds, settings,
-            symbol=close_spec["symbol"],
-            side=close_spec["side"],
-            size=float(close_spec["size"]),
-            portion_pct=float(close_spec.get("portion_pct", 100.0)),
-            order_type=close_spec.get("order_type", "mkt"),
-            limit_price=close_spec.get("limit_price"),
-            dry_run=dry_run,
-        )
-        o_res = await execute_deriv_open(
-            f, creds, settings,
-            symbol=open_spec["symbol"],
-            side=open_spec["side"],
-            size=float(open_spec["size"]),
-            order_type=open_spec.get("order_type", "mkt"),
-            limit_price=open_spec.get("limit_price"),
-            leverage=open_spec.get("leverage"),
-            margin_mode=open_spec.get("margin_mode", "isolated"),
-            stop_loss=open_spec.get("stop_loss"),
-            take_profit=open_spec.get("take_profit"),
-            dry_run=dry_run,
-        )
-        return {"ok": True, "dry_run": dry_run, "close": c_res, "open": o_res}
-
-    # Spot swap: sell existing asset -> buy replacement (single or tranches)
-    c_res = await execute_spot_order(
+    """Close a weak perp position and immediately open its Perpetuals-scan replacement."""
+    c_res = await execute_deriv_close(
         f, creds, settings,
-        pair=close_spec["pair"],
-        asset_class=close_spec.get("asset_class"),
-        side="sell",
-        order_type=close_spec.get("order_type", "market"),
-        volume=float(close_spec["volume"]),
-        price=close_spec.get("price"),
+        symbol=close_spec["symbol"],
+        side=close_spec["side"],
+        size=float(close_spec["size"]),
+        portion_pct=float(close_spec.get("portion_pct", 100.0)),
+        order_type=close_spec.get("order_type", "mkt"),
+        limit_price=close_spec.get("limit_price"),
         dry_run=dry_run,
     )
-    o_res = await execute_spot_order(
+    o_res = await execute_deriv_open(
         f, creds, settings,
-        pair=open_spec["pair"],
-        asset_class=open_spec.get("asset_class"),
-        side="buy",
-        order_type=open_spec.get("order_type", "limit"),
-        volume=open_spec.get("volume"),
-        price=open_spec.get("price"),
-        tranches=open_spec.get("tranches"),
-        eurusd=float(open_spec.get("eurusd") or 1.08),
+        symbol=open_spec["symbol"],
+        side=open_spec["side"],
+        size=float(open_spec["size"]),
+        order_type=open_spec.get("order_type", "mkt"),
+        limit_price=open_spec.get("limit_price"),
+        leverage=open_spec.get("leverage"),
+        margin_mode=open_spec.get("margin_mode", "isolated"),
+        stop_loss=open_spec.get("stop_loss"),
+        take_profit=open_spec.get("take_profit"),
         dry_run=dry_run,
     )
     return {"ok": True, "dry_run": dry_run, "close": c_res, "open": o_res}

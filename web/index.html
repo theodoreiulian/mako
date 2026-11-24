@@ -18,21 +18,21 @@
     <nav class="views" role="tablist">
       <button class="view on" data-view="portfolio" role="tab" aria-selected="true">Portfolio manager</button>
       <button class="view" data-view="weekend" role="tab" aria-selected="false">Sunday trades</button>
-      <button class="view" data-view="crash" role="tab" aria-selected="false">Crash dips</button>
+      <button class="view" data-view="crash" role="tab" aria-selected="false">Perpetuals</button>
     </nav>
     <div class="bar-right">
-      <button class="pf-pill" id="headerPfPill" title="Live Kraken Pro portfolio summary" hidden></button>
+      <button class="pf-pill" id="headerPfPill" title="Live Kraken Futures account summary" hidden></button>
       <button class="ghost" id="settingsBtn" aria-controls="drawer">Settings</button>
     </div>
   </header>
 
   <section class="rail" id="portfolioRail" hidden>
-    <ol class="stages stages-6" id="portfolioStages"></ol>
+    <ol class="stages stages-5" id="portfolioStages"></ol>
     <div class="rail-log" id="portfolioRailLog" aria-live="polite"></div>
   </section>
 
   <section class="rail" id="crashRail" hidden>
-    <ol class="stages stages-7" id="crashStages"></ol>
+    <ol class="stages stages-8" id="crashStages"></ol>
     <div class="rail-log" id="crashRailLog" aria-live="polite"></div>
   </section>
 
