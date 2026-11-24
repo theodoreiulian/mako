@@ -440,13 +440,13 @@ export function updatePerpCatalogDatalist(catalog) {
 function renderPerpPillarBars(pillars) {
   const p = pillars || {};
   const items = [
-    ["dislocation", "Crash Dislocation", "18%"],
-    ["positioning", "Derivatives Positioning", "18%"],
-    ["technical", "Multi-TF Technicals", "18%"],
-    ["fundamentals", "Quality / Tokenomics", "16%"],
-    ["empirical", "Empirical Backtest", "12%"],
-    ["catalysts", "News & Catalysts", "10%"],
-    ["execution", "Liquidity & Execution", "8%"],
+    ["dislocation", "Crash Dislocation", "16%"],
+    ["positioning", "Derivatives Positioning", "24%"],
+    ["technical", "Multi-TF Technicals", "22%"],
+    ["fundamentals", "Quality / Tokenomics", "10%"],
+    ["empirical", "Empirical Backtest", "10%"],
+    ["catalysts", "News & Catalysts", "8%"],
+    ["execution", "Liquidity & Execution", "10%"],
   ];
   return `<div class="pillars">${items
     .map(([k, lbl, w]) => {

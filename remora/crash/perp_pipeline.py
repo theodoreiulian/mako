@@ -546,7 +546,7 @@ class PerpCrashScanner:
         pooled_crash_bt = perp_scoring.pool_crash_perp_backtests(raw_crash_bts)
         pooled_setups = setups.pool(raw_std_bts)
         pooled_eq_bt = scoring.pool_dip_backtests(raw_eq_bts)
-        mctx = core_model.market_ctx(bundles, (macro_data.get("fng") or {}).get("value"))
+        mctx = perp_scoring.compute_perp_market_ctx(bundles, (macro_data.get("fng") or {}).get("value"))
 
         cal = cal_mod.Calibration()
         rk = edge_mod.Ranker()
@@ -604,19 +604,7 @@ class PerpCrashScanner:
 
         self.stage("score", len(insts) * 2, "done")
 
-        def _sort_key(x):
-            p = x.get("recommended_plan") or {}
-            er = p.get("expected_r") or -9.0
-            sc = x.get("score", 0.0)
-            ev = p.get("ev_eur") or -1e9
-            rank_metric = 0.65 * er + 0.35 * ((sc - 50.0) / 100.0)
-            return (
-                perp_scoring.PERP_TIER_ORDER.get(x.get("tier", "no_edge"), 3),
-                -rank_metric,
-                -ev,
-            )
-
-        bundles.sort(key=_sort_key)
+        bundles.sort(key=perp_scoring.perp_sort_key)
 
         # 7. Optional Gemini AI Synthesis on Top Perpetual Trade Candidates
         month = storage.month_usage()
@@ -640,10 +628,32 @@ class PerpCrashScanner:
                         out = await crash_ai.synthesize_perp_candidate(gem, s.gemini_model, s.gemini_thinking, b, macro_data)
                         if out:
                             b["ai"] = out
-                            adj = float(np.clip(float(out.get("score_adjust") or 0.0), -8.0, 8.0))
+                            adj = float(np.clip(float(out.get("score_adjust") or 0.0), -6.0, 3.0))
                             if adj > 0 and b.get("tier") not in ("strong_trade", "tactical_trade"):
                                 adj = 0.0
                             b["score"] = round(float(np.clip(b["score"] + adj * 0.5, 0.0, 100.0)), 1)
+
+                            ai_pref = (out.get("preferred_side") or "").lower()
+                            ai_erisk = (out.get("event_risk") or "").lower()
+                            quant_erisk = ((b.get("catalysts") or {}).get("event_risk") or "none").lower()
+                            rec_side = b.get("recommended_side", "none")
+                            opposes = ai_pref == "none" or (rec_side in ("long", "short") and ai_pref in ("long", "short") and ai_pref != rec_side)
+                            new_high_risk = ai_erisk == "high" and quant_erisk != "high"
+                            if opposes and rec_side in ("long", "short"):
+                                b["flags"].append(f"AI risk veto: model prefers {ai_pref.upper()} rather than quant {rec_side.upper()}")
+                                if b.get("tier") == "strong_trade":
+                                    b["tier"] = "tactical_trade"
+                                    b["tier_reason"] = f"Downgraded from Strong due to AI opposing preference ({ai_pref.upper()})"
+                                elif b.get("tier") == "tactical_trade":
+                                    b["tier"] = "watch"
+                                    b["recommended_side"] = "none"
+                                    b["tier_reason"] = f"Capped at Watch due to AI opposing preference ({ai_pref.upper()})"
+                            elif new_high_risk and rec_side in ("long", "short"):
+                                b["flags"].append("AI flagged elevated high event risk inside swing window")
+                                if b.get("tier") == "strong_trade":
+                                    b["tier"] = "tactical_trade"
+                                    b["tier_reason"] = "Downgraded from Strong due to AI high event risk warning"
+
                             b["narrative"]["headline"] = out.get("headline") or b["narrative"]["headline"]
                             b["narrative"]["thesis"] = out.get("thesis") or b["narrative"]["thesis"]
                             b["narrative"]["crash_angle"] = out.get("crash_cause") or b["narrative"]["crash_angle"]
@@ -665,7 +675,7 @@ class PerpCrashScanner:
 
         # 8. Final Ranking & Correlation-Guarded L/S Portfolio Book
         self.stage("portfolio", 1)
-        bundles.sort(key=_sort_key)
+        bundles.sort(key=perp_scoring.perp_sort_key)
         for idx, b in enumerate(bundles, 1):
             b["rank"] = idx
 
@@ -720,6 +730,7 @@ class PerpCrashScanner:
                 }
                 for k, v in pooled_crash_bt.items()
             },
+            "mkt_prior": mctx.get("mkt_prior", 0.0),
             "macro": macro_public,
             "portfolio": portfolio,
             "ai": {
@@ -904,10 +915,15 @@ async def research_perp(
             fh = tk_v.get("relativeFundingRate")
             pseudo_list.append({
                 "symbol": sym_k,
+                "tk": {"volume_usd": float(tk_v.get("volumeQuote") or 0.0)},
                 "tech": {"ok": sym_k == inst.symbol or sym_k == "PF_XBTUSD", "trend_score": tech.get("trend_score"), "momentum_score": tech.get("momentum_score"), "returns": tech.get("returns") or {}},
                 "pos": {"kraken_funding_8h_pct": float(fh) * 8 * 100 if fh is not None else None},
             })
-        mctx = core_model.market_ctx(pseudo_list, (macro_data.get("fng") or {}).get("value"))
+        mctx = perp_scoring.compute_perp_market_ctx(pseudo_list, (macro_data.get("fng") or {}).get("value"))
+        if latest_perp and (time.time() - (latest_perp.get("finished_at") or 0) < 7200):
+            fresh_prior = (latest_perp.get("summary") or {}).get("mkt_prior")
+            if fresh_prior is not None:
+                mctx["mkt_prior"] = float(fresh_prior)
 
         b = {
             "symbol": inst.symbol,

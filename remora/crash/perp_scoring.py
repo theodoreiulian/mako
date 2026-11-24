@@ -22,16 +22,27 @@ from ..sources import kraken as kraken_fut
 from . import scoring as spot_scoring
 
 PERP_PILLAR_WEIGHTS = {
-    "dislocation": 0.18,
-    "positioning": 0.18,
-    "technical": 0.18,
-    "fundamentals": 0.16,
-    "empirical": 0.12,
-    "catalysts": 0.10,
-    "execution": 0.08,
+    "dislocation": 0.16,
+    "positioning": 0.24,
+    "technical": 0.22,
+    "fundamentals": 0.10,
+    "empirical": 0.10,
+    "catalysts": 0.08,
+    "execution": 0.10,
 }
 
 PERP_TIER_ORDER = {"strong_trade": 0, "tactical_trade": 1, "watch": 2, "no_edge": 3}
+
+
+def perp_sort_key(x: dict) -> tuple:
+    """Rank perpetual recommendations by tier, risk-adjusted rank_metric, then EV."""
+    p = x.get("recommended_plan") or {}
+    rm = p.get("rank_metric")
+    if rm is None:
+        er = p.get("expected_r") or -9.0
+        rm = 0.55 * er + 0.28 * ((x.get("score", 0.0) - 50.0) / 100.0)
+    ev = p.get("ev_eur") or -1e9
+    return (PERP_TIER_ORDER.get(x.get("tier", "no_edge"), 3), -rm, -ev)
 
 _CEO_RETURN_RE = re.compile(r"\b(return\w*\s+as\s+ceo|reinstat\w*.*ceo|back\s+as\s+ceo|resumes?\s+ceo)\b", re.I)
 
@@ -221,6 +232,24 @@ def compute_perp_crash_metrics(
     atr_4h_pct = round(atr_4h / live_px * 100.0, 2) if (atr_4h and live_px > 0) else None
     atr_1d_pct = round(atr_1d / live_px * 100.0, 2) if (atr_1d and live_px > 0) else None
 
+    # Causal 48h (12 x 4h bars) 95th-percentile upside/downside tail excursion from closed 4h history
+    tail_fallback = round(min(25.0, max(6.0, (atr_4h_pct or 2.5) * 4.5)), 2)
+    tail_up_48h_pct = tail_fallback
+    tail_dn_48h_pct = tail_fallback
+    if len(c4h) >= 30 and len(h4h) == len(c4h) and len(l4h) == len(c4h):
+        lo_tail = max(0, len(c4h) - 180)
+        cw = c4h[lo_tail:]
+        hw = h4h[lo_tail:]
+        lw = l4h[lo_tail:]
+        if len(cw) >= 30:
+            hi_fwd = np.lib.stride_tricks.sliding_window_view(hw[1:], 12).max(axis=1)
+            lo_fwd = np.lib.stride_tricks.sliding_window_view(lw[1:], 12).min(axis=1)
+            base_w = cw[: len(hi_fwd)]
+            vb = base_w > 0
+            if np.any(vb):
+                tail_up_48h_pct = round(float(np.percentile((hi_fwd[vb] / base_w[vb] - 1.0) * 100.0, 95)), 2)
+                tail_dn_48h_pct = round(float(np.percentile((1.0 - lo_fwd[vb] / base_w[vb]) * 100.0, 95)), 2)
+
     ema20_4h = ind.last(ind.ema(c4h, 20)) if len(c4h) >= 20 else None
     vs_ema20_4h_atr = (
         round((live_px - ema20_4h) / atr_4h, 2)
@@ -308,6 +337,8 @@ def compute_perp_crash_metrics(
         "atr_4h_pct": atr_4h_pct,
         "atr_1d": atr_1d,
         "atr_1d_pct": atr_1d_pct,
+        "tail_up_48h_pct": tail_up_48h_pct,
+        "tail_dn_48h_pct": tail_dn_48h_pct,
         "ann_vol_14d": ann_vol_14d,
         "ann_vol_30d": ann_vol_30d,
         "vol_expansion_ratio": vol_expansion_ratio,
@@ -456,9 +487,12 @@ def detect_perp_catalysts(
                 seen_bull.add(lbl)
 
     # Crypto FDV / supply overhang
+    low_float_squeeze_risk = False
     if cg and cg.get("market_cap") and cg.get("fdv") and cg["market_cap"] > 0:
         fdv_ratio = cg["fdv"] / cg["market_cap"]
         circ = cg.get("circulating_ratio")
+        if fdv_ratio >= 3.0 and (circ is None or circ < 0.25):
+            low_float_squeeze_risk = True
         if fdv_ratio >= 3.0 and (circ is None or circ < 0.35):
             lbl = "Heavy Token Unlock / FDV Overhang"
             if lbl not in seen_red:
@@ -537,12 +571,14 @@ def detect_perp_catalysts(
         any(tok in (rf.get("label") or "").lower() for tok in ("hack", "exploit", "delist", "halt", "suspend", "bankrupt", "insolven", "fraud"))
         for rf in red_flags
     )
-    # Severe bearish catalysts strengthen short thesis (except pure ETF/vol decay and catastrophic tail-risk events)
-    short_catalyst_boost = sum(
+    # Severe bearish catalysts strengthen short thesis (exclude static FDV overhang, ETF/vol decay, earnings, and catastrophic tail-risk events)
+    dir_penalty = sum(
         rf["penalty"] for rf in red_flags
-        if rf["label"] not in ("3x Inverse ETF Perp", "3x Leveraged ETF Decay") and not rf["label"].startswith("Imminent Earnings")
+        if rf["label"] not in ("Heavy Token Unlock / FDV Overhang", "3x Inverse ETF Perp", "3x Leveraged ETF Decay")
+        and not rf["label"].startswith("Imminent Earnings")
     )
-    raw_dir = (long_bonus - long_penalty * 0.7) / 28.0 + 0.35 * news_lex
+    short_catalyst_boost = dir_penalty
+    raw_dir = (long_bonus - dir_penalty * 0.7) / 28.0 + 0.35 * news_lex
     if short_catalyst_boost >= 18.0 and news_lex < 0 and not has_tail_event:
         raw_dir -= min(0.35, short_catalyst_boost / 60.0)
     elif has_tail_event:
@@ -560,10 +596,104 @@ def detect_perp_catalysts(
         "directional_bias": directional_bias,
         "event_risk": event_risk,
         "has_tail_event": has_tail_event,
+        "low_float_squeeze_risk": low_float_squeeze_risk,
         "ceo_reinstated": ceo_returned,
         "is_inverse": is_inverse,
         "is_leveraged_etf": is_lev,
     }
+
+
+def effective_funding_8h(pos: dict | None) -> tuple[float | None, bool]:
+    """Return (OI-weighted & smoothed 8h funding %, funding_dislocated flag)."""
+    pos = pos or {}
+    k_f8 = _float(pos.get("kraken_funding_8h_pct"))
+    k_pred = _float(pos.get("kraken_predicted_8h_pct"))
+    f24 = _float(pos.get("funding_8h_24h_avg_pct"))
+    cross_f8 = _float(pos.get("cross_funding_8h_pct"))
+    oi_k = float(pos.get("oi_usd_kraken") or 0.0)
+    oi_tot = float(pos.get("oi_usd_total") or oi_k or 0.0)
+
+    if k_f8 is not None and f24 is not None:
+        k_eff: float | None = 0.65 * k_f8 + 0.35 * f24
+    elif k_f8 is not None and k_pred is not None:
+        k_eff = 0.65 * k_f8 + 0.35 * k_pred
+    else:
+        k_eff = k_f8 if k_f8 is not None else f24
+
+    funding_dislocated = bool(
+        cross_f8 is not None
+        and k_f8 is not None
+        and (
+            abs(k_f8 - cross_f8) >= 0.05
+            or (k_f8 * cross_f8 < 0 and abs(k_f8 - cross_f8) >= 0.03)
+            or (oi_k > 0 and oi_tot > 0 and (oi_k / oi_tot) < 0.03 and abs(k_f8 - cross_f8) >= 0.025)
+        )
+    )
+    if cross_f8 is not None and k_eff is not None and oi_tot > 0:
+        share = oi_k / oi_tot
+        w_k = min(0.05, share) if funding_dislocated else float(np.clip(share, 0.02, 0.25))
+        eff_f8: float | None = w_k * k_eff + (1.0 - w_k) * cross_f8
+    elif cross_f8 is not None:
+        eff_f8 = cross_f8
+    else:
+        eff_f8 = k_eff
+    return eff_f8, funding_dislocated
+
+
+def compute_perp_market_ctx(bundles: list[dict], fng: dict | int | None, T: float | None = None) -> dict:
+    """Cross-sectional context with liquid OI-weighted funding ranks and causal market regime prior."""
+    mctx = model.market_ctx(bundles, fng, T)
+    eff_map: dict[str, float] = {}
+    liq_eff: list[float] = []
+    all_eff: list[float] = []
+    trds: list[float] = []
+    r14s: list[float] = []
+
+    for b in bundles:
+        sym = b.get("symbol")
+        if not sym:
+            continue
+        eff_f8, _ = effective_funding_8h(b.get("pos") or {})
+        vol_usd = float((b.get("tk") or {}).get("volume_usd") or 0.0)
+        is_liq = vol_usd >= 150_000.0
+        if eff_f8 is not None:
+            eff_map[sym] = eff_f8
+            all_eff.append(eff_f8)
+            if is_liq:
+                liq_eff.append(eff_f8)
+        tech = b.get("tech") or {}
+        inst = b.get("inst") or {}
+        if is_liq and tech.get("ok") and effective_asset_class(inst) != "fiat_stablecoin":
+            if tech.get("trend_score") is not None:
+                trds.append(float(tech["trend_score"]))
+            cm = b.get("crash_metrics") or {}
+            r14 = cm.get("ret_14d")
+            if r14 is None:
+                r14 = (tech.get("returns") or {}).get("14d")
+            r14s.append(float(r14) if r14 is not None else 0.0)
+
+    dist = sorted(liq_eff if len(liq_eff) >= 6 else all_eff)
+    if len(dist) >= 2:
+        arr = np.array(dist, dtype=float)
+        denom = float(len(arr) - 1)
+        for sym, eff_f8 in eff_map.items():
+            idx = int(np.searchsorted(arr, eff_f8, side="left"))
+            rk_val = float(np.clip(idx / denom, 0.0, 1.0))
+            rk_d = mctx["ranks"].setdefault(sym, {})
+            rk_d["funding"] = rk_val
+            rk_d["eff_funding_8h"] = eff_f8
+    else:
+        for sym, eff_f8 in eff_map.items():
+            mctx["ranks"].setdefault(sym, {})["eff_funding_8h"] = eff_f8
+
+    if len(trds) >= 8:
+        mkt_trd = float(np.median(trds))
+        mkt_r14 = float(np.median(r14s)) if r14s else 0.0
+        mkt_prior = float(np.clip(0.38 * mkt_trd + 0.18 * math.tanh(mkt_r14 / 14.0), -0.50, 0.50))
+    else:
+        mkt_prior = 0.0
+    mctx["mkt_prior"] = round(mkt_prior, 3)
+    return mctx
 
 
 def _bracket_for_side(
@@ -573,60 +703,62 @@ def _bracket_for_side(
     tech: dict,
     sub_regime: str,
     has_active_setup: str | None,
+    eac: str = "crypto",
 ) -> tuple[float, float, float, float, str, str]:
-    """Choose crash-calibrated (ks, kt, max_hold_h, exp_hold_h, strategy_key, strategy_label)."""
+    """Choose noise-resistant (ks, kt, max_hold_h, exp_hold_h, strategy_key, strategy_label)."""
     atr_4h = cm.get("atr_4h") or entry * 0.025
     atr_4h = max(entry * 0.005, min(entry * 0.12, atr_4h))
 
-    # Base stop width: wider in capitulation / snapback to survive crash wicks
-    base_ks = 2.2 if sub_regime in ("active_capitulation", "relief_snapback") else 2.0
+    # Wider noise-resistant stops; expanded in capitulation / snapback volatility
+    base_ks = 2.6 if sub_regime in ("active_capitulation", "relief_snapback") else 2.4
     ks = base_ks
     if side == "long" and cm.get("support"):
         for lv in cm["support"]:
             dist_atr = (entry - lv) / atr_4h
-            if 1.6 <= dist_atr <= 2.9:
+            if 2.0 <= dist_atr <= 3.1:
                 ks = dist_atr + 0.25  # place stop slightly beyond structural support
                 break
     elif side == "short" and cm.get("resistance"):
         for lv in cm["resistance"]:
             dist_atr = (lv - entry) / atr_4h
-            if 1.6 <= dist_atr <= 2.9:
+            if 2.0 <= dist_atr <= 3.1:
                 ks = dist_atr + 0.25  # place stop slightly beyond structural resistance
                 break
 
-    stop_frac = float(np.clip(ks * atr_4h / entry, 0.014, 0.16))
+    min_stop_frac = 0.022 if eac in ("stock", "index", "commodity") else 0.015
+    stop_frac = float(np.clip(ks * atr_4h / entry, min_stop_frac, 0.14))
     ks = stop_frac * entry / atr_4h
 
-    # Strategy classification & R:R
+    # Strategy classification & realistic R:R
     if side == "long":
         if has_active_setup == "capitulation_bounce" or ((cm.get("rsi_4h") or 50) <= 34 and (cm.get("z_5d") or 0) <= -1.2):
-            strat, strat_lbl, rr, max_h, exp_h = "capitulation_bounce", "Capitulation Bounce", 2.6, 120.0, 52.0
+            strat, strat_lbl, rr, max_h, exp_h = "capitulation_bounce", "Capitulation Bounce", 2.0, 96.0, 44.0
         elif has_active_setup == "strength_long" or ((tech.get("trend_score") or 0) > 0.2 and (cm.get("rel_7d_bench") or 0) > 2.0):
-            strat, strat_lbl, rr, max_h, exp_h = "strength_long", "Crisis Relative Strength", 2.5, 120.0, 56.0
+            strat, strat_lbl, rr, max_h, exp_h = "strength_long", "Crisis Relative Strength", 2.2, 120.0, 52.0
         else:
-            strat, strat_lbl, rr, max_h, exp_h = "mean_reversion", "Crash Reversion Long", 2.5, 120.0, 54.0
-        # Snap target conservatively to resistance if within [2.0, 3.2] R
+            strat, strat_lbl, rr, max_h, exp_h = "mean_reversion", "Crash Reversion Long", 2.1, 108.0, 48.0
         if cm.get("resistance"):
             for lv in cm["resistance"]:
                 r_dist = (lv - entry) / (stop_frac * entry)
-                if 2.1 <= r_dist <= 3.1:
+                if 1.8 <= r_dist <= 2.5:
                     rr = r_dist * 0.96
                     break
+        rr = float(np.clip(rr, 1.8, 2.4))
     else:
         if has_active_setup == "relief_fade" or (sub_regime == "relief_snapback" and (cm.get("rebound_from_low_7d_pct") or 0) >= 8.0):
-            strat, strat_lbl, rr, max_h, exp_h = "relief_fade", "Dead-Cat Relief Fade", 2.5, 80.0, 40.0
+            strat, strat_lbl, rr, max_h, exp_h = "relief_fade", "Dead-Cat Relief Fade", 2.0, 96.0, 44.0
         elif has_active_setup == "breakdown_short" or ((cm.get("z_5d") or 0) <= -1.3 and (tech.get("trend_score") or 0) < -0.25):
-            strat, strat_lbl, rr, max_h, exp_h = "breakdown_short", "Trend Breakdown Short", 2.6, 120.0, 48.0
+            strat, strat_lbl, rr, max_h, exp_h = "breakdown_short", "Trend Breakdown Short", 2.1, 108.0, 48.0
         else:
-            strat, strat_lbl, rr, max_h, exp_h = "crowded_fade", "Crowded Long / Weak Fade", 2.4, 96.0, 46.0
+            strat, strat_lbl, rr, max_h, exp_h = "crowded_fade", "Crowded Long / Weak Fade", 2.0, 108.0, 48.0
         if cm.get("support"):
             for lv in cm["support"]:
                 r_dist = (entry - lv) / (stop_frac * entry)
-                if 2.1 <= r_dist <= 3.1:
+                if 1.7 <= r_dist <= 2.3:
                     rr = r_dist * 0.96
                     break
+        rr = float(np.clip(rr, 1.8, 2.3))
 
-    rr = float(np.clip(rr, 2.2, 3.1))
     kt = ks * rr
     return ks, kt, max_h, exp_h, strat, strat_lbl
 
@@ -641,7 +773,7 @@ def _pillar_biases(
     mctx: dict,
     pooled_crash_bt: dict,
     pooled_setups: dict,
-) -> tuple[dict[str, float], float, dict[str, dict]]:
+) -> tuple[dict[str, float], float, dict[str, Any]]:
     """Compute the 6 directional pillar biases in [-1, +1] (+ = LONG, - = SHORT) + execution [0, 100]."""
     inst = b["inst"]
     tk = b["tk"]
@@ -651,91 +783,95 @@ def _pillar_biases(
     vix_c = (macro.get("vix") or {}).get("close") or 20.0
     rk = (mctx.get("ranks") or {}).get(inst["symbol"], {})
     is_inverse = cat.get("is_inverse", False)
+    vol_usd = float(tk.get("volume_usd") or 0.0)
+    atr4_pct = float(cm.get("atr_4h_pct") or 2.5)
+    cg = b.get("cg") or {}
+    dl = b.get("dl") or {}
+    cg_rank = cg.get("rank") or 999
+    mcap = cg.get("market_cap") or 0.0
 
-    # 1. Dislocation & Snapback Stretch (-1 .. +1)
+    eff_f8, funding_dislocated = effective_funding_8h(pos)
+    t_score = float(tech.get("trend_score") or 0.0)
+    m_score = float(tech.get("momentum_score") or 0.0)
+
+    # 1. Dislocation & Market Structure (-1 .. +1): rewards orderly sweet spots only
     b_dis = 0.0
     dd = cm.get("dd_from_peak") or 0.0
     z5 = cm.get("z_5d") or 0.0
     z24 = cm.get("z_24h") or 0.0
     reb7 = cm.get("rebound_from_low_7d_pct") or 0.0
+    rsi1d = cm.get("rsi_1d") or 50.0
     rsi4 = cm.get("rsi_4h") or 50.0
+    pir = cm.get("pos_in_range") if cm.get("pos_in_range") is not None else 50.0
+    ret24 = cm.get("ret_24h") or 0.0
+    ret7 = cm.get("ret_7d") or 0.0
     vs_ema4 = cm.get("vs_ema20_4h_atr")
+    vs_sma50 = cm.get("vs_sma50_1d_pct")
     if not is_inverse:
-        # Deeply depressed near lows -> positive (long bounce); sharp extended snapback in downtrend -> negative (short fade)
-        if dd <= -15.0 and z5 <= -1.2 and reb7 < 8.0 and rsi4 <= 42.0:
-            b_dis += min(0.75, (-dd - 10.0) / 45.0 + (-z5 - 1.0) * 0.25)
-        oversold_squeeze_zone = rsi4 <= 32.0 or (vs_ema4 is not None and vs_ema4 <= -1.5)
-        if dd <= -18.0 and (reb7 >= 12.0 or z24 >= 1.8 or rsi4 >= 62.0) and not oversold_squeeze_zone:
-            # Overextended bounce inside broader crash drawdown (skip when still deeply below 4h EMA / oversold RSI)
-            fade = min(0.75, (reb7 - 8.0) / 30.0 + max(0.0, z24 - 1.2) * 0.25)
-            if sub_reg == "relief_snapback":
-                fade *= 1.25
-            if rsi4 < 40.0:
-                fade *= 0.5
-            b_dis -= fade
-        if (cm.get("ret_24h") or 0) <= -5.0 and (cm.get("vs_sma50_1d_pct") or 0) < -10.0 and rsi4 > 34:
-            b_dis -= 0.25  # active breakdown without capitulation floor yet
-        if dd > -8.0 and (cm.get("ret_7d") or 0) > 1.0:
-            b_dis += 0.20  # resilient leader holding above crash
+        sma50_ok = vs_sma50 is None or (-32.0 <= vs_sma50 <= -2.0)
+        if -60.0 <= dd <= -10.0 and sma50_ok and rsi1d >= 28.0 and (vs_ema4 is None or vs_ema4 < 1.3) and ret24 < 6.0:
+            if 4.0 <= reb7 <= 16.0 and 42.0 <= rsi4 <= 62.0:
+                fade = 0.45 * (1.15 if sub_reg == "relief_snapback" else 1.0)
+                b_dis -= fade
+            elif z5 <= -1.0 and t_score < -0.25 and pir >= 8.0 and reb7 >= 2.0:
+                b_dis -= 0.45
+            elif t_score < -0.25 and pir >= 10.0:
+                b_dis -= 0.25
+        if t_score >= 0.40 and m_score >= 0.0 and pir >= 30.0 and ret7 < 38.0 and z5 < 3.2:
+            b_dis += 0.40
+        if eac in ("stock", "index", "commodity") and dd > -8.0 and ret7 > 1.0:
+            b_dis += 0.15
+        if (
+            dd <= -15.0
+            and eff_f8 is not None
+            and eff_f8 <= -0.06
+            and vol_usd >= 1_000_000
+            and atr4_pct < 5.0
+            and (eac != "crypto" or cg_rank <= 25 or mcap >= 5e9)
+        ):
+            b_dis += 0.30
     else:
-        # Inverse ETF (SOXS): if it crashed -25% in 24h on relief rally while semis bounced, don't call it a quality dip
         if z24 <= -1.8:
-            b_dis -= 0.25  # semi rebound trend makes inverse long dangerous unless semis roll over
+            b_dis -= 0.25
     b_dis = float(np.clip(b_dis, -1.0, 1.0))
 
-    # 2. Derivatives Positioning (-1 .. +1)
+    # 2. Derivatives Positioning & OI-Weighted Smoothed Funding (-1 .. +1)
     pos_s = float(pos.get("score") or 0.0)
     rk_f = rk.get("funding")
-    k_f8 = pos.get("kraken_funding_8h_pct")
-    cross_f8 = pos.get("cross_funding_8h_pct")
     oi_k = float(pos.get("oi_usd_kraken") or 0.0)
     oi_tot = float(pos.get("oi_usd_total") or oi_k or 0.0)
-    # Weight funding signal by global OI when thin Kraken funding diverges sharply from major perp venues
-    funding_dislocated = (
-        cross_f8 is not None
-        and k_f8 is not None
-        and ((k_f8 * cross_f8 < 0 and abs(k_f8 - cross_f8) >= 0.12) or abs(k_f8 - cross_f8) >= 0.25)
-    )
-    if cross_f8 is not None and k_f8 is not None and oi_tot > 0:
-        w_k = float(np.clip(oi_k / oi_tot, 0.10, 1.0)) if not funding_dislocated else min(0.15, float(np.clip(oi_k / oi_tot, 0.05, 1.0)))
-        eff_f8 = w_k * k_f8 + (1.0 - w_k) * cross_f8
-    else:
-        eff_f8 = k_f8 if k_f8 is not None else cross_f8
 
-    b_pos = pos_s * 0.65
-    if rk_f is not None and not (funding_dislocated and oi_k < 500_000):
-        # High funding rank (crowd paying longs) -> favours SHORT; low rank (shorts paying) -> favours LONG
-        b_pos += (0.5 - rk_f) * 0.70
+    b_pos = pos_s * 0.55
     if eff_f8 is not None:
-        if eff_f8 <= -0.04:
-            b_pos += min(0.45, (-eff_f8) / 0.12)
-        elif eff_f8 >= 0.05:
-            b_pos -= min(0.45, eff_f8 / 0.12)
+        b_pos += -0.65 * math.tanh(eff_f8 / 0.06)
+    if rk_f is not None and not (funding_dislocated and oi_k < 500_000):
+        b_pos += (0.5 - rk_f) * 0.50
+    thin_share = (0.0 < oi_k < 500_000) or (oi_tot > 0.0 and (oi_k / oi_tot) < 0.05)
+    if pos_s >= 0.20 and b_pos < 0.0 and thin_share:
+        b_pos = max(b_pos, -0.10)
+    elif pos_s <= -0.20 and b_pos > 0.0 and thin_share:
+        b_pos = min(b_pos, 0.10)
     b_pos = float(np.clip(b_pos, -1.0, 1.0))
 
     # 3. Multi-timeframe Technicals (-1 .. +1)
-    t_score = float(tech.get("trend_score") or 0.0)
-    m_score = float(tech.get("momentum_score") or 0.0)
     agree = float(tech.get("tf_agreement") or 0.5)
-    b_tech = (0.55 * t_score + 0.45 * m_score) * (0.7 + 0.3 * agree)
-    if rsi4 <= 26.0:
-        b_tech += 0.35
-    elif rsi4 >= 74.0:
-        b_tech -= 0.35
+    b_tech = (0.55 * t_score + 0.25 * m_score + 0.20 * float(np.clip(z5 / 2.5, -1.0, 1.0))) * (0.75 + 0.25 * agree)
+    if b_tech < 0.0 and ((vs_sma50 is not None and vs_sma50 <= -32.0) or rsi1d <= 27.0 or (vs_ema4 is not None and vs_ema4 <= -1.8)):
+        b_tech *= 0.40
+    if b_tech > 0.0 and (ret7 >= 40.0 or z5 >= 3.8):
+        b_tech *= 0.40
     lv = tech.get("levels") or {}
     sup_atr = lv.get("support_atr")
     res_atr = lv.get("resistance_atr")
-    if sup_atr is not None and sup_atr <= 0.8:
-        b_tech += 0.18
-    if res_atr is not None and res_atr <= 0.8:
-        b_tech -= 0.18
+    if sup_atr is not None and sup_atr <= 0.8 and t_score > -0.4:
+        b_tech += 0.15
+    if res_atr is not None and res_atr <= 0.8 and ret24 < 8.0 and (vs_ema4 is None or vs_ema4 < 1.5):
+        b_tech -= 0.15
     b_tech = float(np.clip(b_tech, -1.0, 1.0))
 
-    # 4. Fundamentals & Asset Quality (-1 .. +1)
+    # 4. Fundamentals & Asset Quality (-1 .. +1; FDV/low-float handled as long-only hazard, not short boost)
     b_fund = 0.0
     eq_score = b.get("equity_score") or {}
-    cg = b.get("cg") or {}
-    dl = b.get("dl") or {}
     if eac in ("stock", "index") and eq_score:
         q = (eq_score.get("pillars") or {}).get("quality", 50.0)
         val = (eq_score.get("pillars") or {}).get("valuation", 50.0)
@@ -749,64 +885,56 @@ def _pillar_biases(
         else:
             b_fund = -0.20 if vix_c >= 30.0 else 0.0
     elif eac == "crypto":
-        rank = cg.get("rank") or 999
-        mcap = cg.get("market_cap") or 0.0
-        fdv = cg.get("fdv") or 0.0
         rel7 = cm.get("rel_7d_bench") or 0.0
-        if rank <= 15 or mcap >= 10e9:
+        if cg_rank <= 15 or mcap >= 10e9:
             b_fund += 0.25
-        elif rank > 150 or (0 < mcap < 300e6):
-            b_fund -= 0.20
-        if fdv and mcap and fdv / mcap >= 3.0:
-            b_fund -= 0.35
-        b_fund += float(np.clip(rel7 / 18.0, -0.35, 0.35))
+        b_fund += float(np.clip(rel7 / 22.0, -0.35, 0.35))
         if dl and dl.get("tvl_change_7d") is not None:
             b_fund += float(np.clip(dl["tvl_change_7d"] / 30.0, -0.25, 0.25))
     b_fund = float(np.clip(b_fund, -1.0, 1.0))
 
-    # 5. Empirical Setup & Crash Backtest (-1 .. +1)
+    # 5. Empirical Regime + 48h Tail-Survival + Active Setup (-1 .. +1)
     crash_bt = b.get("_crash_bt") or {}
     std_bt = (b.get("_bt") or {}).get("4h") or {}
 
     def best_emp_r(side: str) -> tuple[float, str | None, dict]:
-        best_r = -9.0
+        best_r = 0.0
         active_nm = None
         best_sh: dict = {}
-        for k_nm in ("capitulation_bounce", "strength_long", "baseline") if side == "long" else ("relief_fade", "breakdown_short", "baseline"):
+        for k_nm in ("capitulation_bounce", "strength_long") if side == "long" else ("relief_fade", "breakdown_short"):
             key = f"{k_nm}:{side}"
             st = crash_bt.get(key) or {"n": 0}
-            if k_nm != "baseline" and st.get("active"):
-                active_nm = k_nm
-            sh = shrink_crash_perp_backtest(st, pooled_crash_bt.get(key), "baseline" if k_nm == "baseline" else "setup")
-            if k_nm == "baseline" or st.get("active"):
-                if sh["expectancy_r"] > best_r:
+            if st.get("active"):
+                sh = shrink_crash_perp_backtest(st, pooled_crash_bt.get(key), "setup")
+                if active_nm is None or sh["expectancy_r"] > best_r:
+                    active_nm = k_nm
                     best_r = sh["expectancy_r"]
                     best_sh = sh
-        # Check standard 4h setups too
-        for k_nm in ("trend_pullback", "mean_reversion", "baseline"):
+        for k_nm in ("trend_pullback", "mean_reversion"):
             key = f"{k_nm}:{side}"
             st = std_bt.get(key) or {"n": 0}
-            sh = setups.shrunk(st, (pooled_setups.get("4h") or {}).get(key), "baseline" if k_nm == "baseline" else "setup")
-            if k_nm == "baseline" or st.get("active"):
-                if sh["expectancy_r"] > best_r:
+            if st.get("active"):
+                sh = setups.shrunk(st, (pooled_setups.get("4h") or {}).get(key), "setup")
+                if not best_sh or sh["expectancy_r"] > best_r:
                     best_r = sh["expectancy_r"]
-                    if not best_sh:
-                        best_sh = sh
+                    best_sh = sh
         return best_r, active_nm, best_sh
 
     emp_r_l, act_l, sh_l = best_emp_r("long")
     emp_r_s, act_s, sh_s = best_emp_r("short")
-    b_emp = float(np.clip((emp_r_l - emp_r_s) * 2.5, -1.0, 1.0))
+    mkt_prior = float(mctx.get("mkt_prior") or 0.0)
+    tail_up = float(cm.get("tail_up_48h_pct") or 12.0)
+    tail_dn = float(cm.get("tail_dn_48h_pct") or 12.0)
+    tail_sym = float(np.clip((tail_up - tail_dn) / 32.0, -0.25, 0.25))
+    active_delta = float(np.clip((emp_r_l - emp_r_s) * 0.5, -0.20, 0.20))
+    b_emp = float(np.clip(mkt_prior + tail_sym + active_delta, -0.75, 0.75))
 
     # 6. Catalysts & News (-1 .. +1)
     b_cat = float(cat.get("directional_bias") or 0.0)
 
     # 7. Execution & Liquidity Score (0 .. 100)
-    vol_usd = float(tk.get("volume_usd") or 0.0)
     spread_pct = (tk.get("spread_frac") or 0.003) * 100.0
-    oi_usd = float(pos.get("oi_usd_total") or pos.get("oi_usd_kraken") or 0.0)
-    oi_kraken = float(pos.get("oi_usd_kraken") or 0.0)
-    atr4_pct = float(cm.get("atr_4h_pct") or 0.0)
+    oi_usd = float(pos.get("oi_usd_total") or oi_k or 0.0)
     exec_score = 55.0
     if vol_usd >= 10_000_000:
         exec_score += 25.0
@@ -824,10 +952,22 @@ def _pillar_biases(
         exec_score -= 20.0
     if oi_usd >= 5_000_000:
         exec_score += 6.0
-    if 0.0 < oi_kraken < 100_000 and vol_usd < 2_000_000:
+    if 0.0 < oi_k < 100_000 and vol_usd < 2_000_000:
         exec_score -= 14.0
-    if atr4_pct >= 12.0:
-        exec_score -= 18.0
+    if atr4_pct <= 2.5:
+        exec_score += 8.0
+    elif atr4_pct <= 4.0:
+        exec_score += 3.0
+    elif atr4_pct >= 8.0:
+        exec_score -= 22.0
+    elif atr4_pct >= 5.5:
+        exec_score -= 14.0
+    elif atr4_pct >= 4.8:
+        exec_score -= 7.0
+    if (cm.get("ann_vol_30d") or 0.0) >= 120.0:
+        exec_score -= 10.0
+    if funding_dislocated:
+        exec_score -= 8.0
     if not inst.get("region_ok"):
         exec_score -= 20.0
     if tk.get("suspended"):
@@ -842,7 +982,15 @@ def _pillar_biases(
         "empirical": round(b_emp, 3),
         "catalysts": round(b_cat, 3),
     }
-    meta = {"active_long": act_l, "active_short": act_s, "sh_long": sh_l, "sh_short": sh_s}
+    meta = {
+        "active_long": act_l,
+        "active_short": act_s,
+        "sh_long": sh_l,
+        "sh_short": sh_s,
+        "eff_f8": eff_f8,
+        "funding_dislocated": funding_dislocated,
+        "mkt_prior": mkt_prior,
+    }
     return biases, exec_score, meta
 
 
@@ -868,7 +1016,7 @@ def score_and_plan_perp(
     eac = effective_asset_class(inst)
     regime = macro.get("perp_regime") or {}
     sub_reg = regime.get("sub_regime", "normal")
-    liq_buffer = float(regime.get("liq_buffer") or risk.LIQ_BUFFER)
+    liq_buffer = max(2.0, float(regime.get("liq_buffer") or 2.0))
     vol_lev_factor = float(regime.get("vol_lev_factor") or 1.0)
     sev = (macro.get("diagnosis") or {}).get("severity_score") or 0
 
@@ -911,7 +1059,7 @@ def score_and_plan_perp(
     ann_vol = cm.get("ann_vol_30d") or 65.0
     vol_lev_cap = max(
         settings.leverage_min,
-        min(settings.leverage_max, (140.0 * vol_lev_factor) / max(22.0, ann_vol)),
+        min(settings.leverage_max, (115.0 * vol_lev_factor) / max(22.0, ann_vol)),
     )
 
     # Risk cap tightening for high event risk or severe crash conditions
@@ -927,19 +1075,89 @@ def score_and_plan_perp(
     }
 
     rk_funding = rk.get("funding")
+    eff_f8 = emp_meta.get("eff_f8")
+    funding_dislocated = bool(emp_meta.get("funding_dislocated"))
+    mkt_prior = float(emp_meta.get("mkt_prior") or 0.0)
+    t_score = float(tech.get("trend_score") or 0.0)
+    m_score = float(tech.get("momentum_score") or 0.0)
+    vs_sma50 = cm.get("vs_sma50_1d_pct")
+    rsi_1d = cm.get("rsi_1d")
+    vs_ema4 = cm.get("vs_ema20_4h_atr")
+    ret_24h = cm.get("ret_24h") or 0.0
+    ret_7d = cm.get("ret_7d") or 0.0
+    z_5d = cm.get("z_5d") or 0.0
+    pir = cm.get("pos_in_range") if cm.get("pos_in_range") is not None else 50.0
+    reb7 = cm.get("rebound_from_low_7d_pct") or 0.0
+    crash_retrace = cm.get("crash_retrace_pct") if cm.get("crash_retrace_pct") is not None else 50.0
+    atr_4h_pct = float(cm.get("atr_4h_pct") or ((tech.get("atr_pct")) if tech.get("ok") else 0.0) or 2.5)
+    tail_up = float(cm.get("tail_up_48h_pct") or 12.0)
+    tail_dn = float(cm.get("tail_dn_48h_pct") or 12.0)
+    cg = b.get("cg") or {}
+    cg_rank = cg.get("rank") or 999
+    mcap = cg.get("market_cap") or 0.0
+    bluechip_neg_fund_ok = bool(
+        eff_f8 is not None
+        and eff_f8 <= -0.06
+        and vol_usd >= 1_000_000
+        and atr_4h_pct < 5.0
+        and tail_dn < 22.0
+        and (eac != "crypto" or cg_rank <= 25 or mcap >= 5e9)
+    )
+    tradfi_quality_ok = eac in ("stock", "index", "commodity") and float(biases.get("fundamentals") or 0.0) >= 0.05
+    eff_funding_hourly = (eff_f8 / 800.0) if eff_f8 is not None else pos.get("kraken_funding_hourly")
+
     plans: dict[str, dict] = {}
     aligns: dict[str, float] = {}
+    w_sum_all = sum(PERP_PILLAR_WEIGHTS.values())
+    dir_wsum = sum(PERP_PILLAR_WEIGHTS[k] for k in biases)
 
     for side in ("long", "short"):
         sgn = 1 if side == "long" else -1
         act_setup = emp_meta["active_long"] if side == "long" else emp_meta["active_short"]
-        ks, kt, max_h, exp_h, strat, strat_lbl = _bracket_for_side(side, price, cm, tech, sub_reg, act_setup)
+        ks, kt, max_h, exp_h, strat, strat_lbl = _bracket_for_side(side, price, cm, tech, sub_reg, act_setup, eac=eac)
         stop_frac = ks * atr_4h / price
         rr = kt / ks
 
-        # Directional alignment score in [-1, 1] for this side
-        dir_wsum = sum(PERP_PILLAR_WEIGHTS[k] for k in biases)
         align_side = sum(PERP_PILLAR_WEIGHTS[k] * biases[k] * sgn for k in biases) / dir_wsum
+
+        # Side-specific asymmetric hazard penalty (penalizes traps without flipping the opposite side!)
+        haz_side = 0.0
+        if side == "short":
+            if vs_sma50 is not None and vs_sma50 <= -30.0:
+                haz_side += min(0.35, (-vs_sma50 - 28.0) / 25.0)
+            if rsi_1d is not None and rsi_1d <= 29.0:
+                haz_side += min(0.25, (30.0 - rsi_1d) / 18.0)
+            if vs_ema4 is not None and vs_ema4 >= 1.5:
+                haz_side += min(0.30, (vs_ema4 - 1.3) / 2.2)
+            if ret_24h >= 8.0:
+                haz_side += min(0.25, (ret_24h - 7.0) / 14.0)
+            if eff_f8 is not None and eff_f8 < -0.005:
+                haz_side += min(0.30, (-eff_f8) / 0.035)
+            if t_score > 0.25:
+                haz_side += min(0.35, t_score * 0.45)
+            if mkt_prior > 0.18:
+                haz_side += (mkt_prior - 0.15) * 0.70
+        else:
+            if not bluechip_neg_fund_ok:
+                if t_score < 0.35:
+                    raw_kn = min(0.50, (0.40 - t_score) * 0.65)
+                    haz_side += min(0.15, raw_kn) if tradfi_quality_ok else raw_kn
+                if m_score < 0.0:
+                    haz_side += min(0.25, (-m_score + 0.05) * 0.45)
+            if eff_f8 is not None:
+                if eac in ("stock", "index", "commodity"):
+                    if eff_f8 > 0.015:
+                        haz_side += min(0.30, (eff_f8 - 0.015) / 0.04)
+                elif eff_f8 > -0.025:
+                    haz_side += min(0.40, (eff_f8 + 0.03) / 0.04)
+            if ret_7d >= 38.0 or z_5d >= 3.5:
+                haz_side += min(0.35, max(0.0, (ret_7d - 35.0) / 35.0) + max(0.0, (z_5d - 3.2) / 3.0))
+            if cat.get("low_float_squeeze_risk"):
+                haz_side += 0.18
+            if eac == "crypto" and mkt_prior < -0.10 and not bluechip_neg_fund_ok:
+                haz_side += (-mkt_prior - 0.08) * 0.85
+
+        eff_align = align_side - haz_side
 
         # Ranker expected R (from 1-year replay stable carry/vol/liquidity effects)
         rk_row = {
@@ -952,32 +1170,28 @@ def score_and_plan_perp(
         ranker_r = ranker.expected_r(rk_row) if (ranker and ranker.ok) else 0.0
         ranker_r = float(ranker_r or 0.0)
 
-        # Replay-calibrated base probabilities (rescaled smoothly from 3:1 to exact rr)
-        cal_probs = cal.probs({"setup": "baseline", "tf": "4h", "side": side}) if (cal and cal.ok) else None
-        if cal_probs:
-            p_cal = float(cal_probs["win"]) * (4.0 / (1.0 + rr))
-            base_to = float(cal_probs["timeout"])
-            base_r_to = float(cal_probs["r_timeout"])
-        else:
-            p_cal = 0.20 * (4.0 / (1.0 + rr))
-            base_to = 0.24
-            base_r_to = 0.55
+        # Honest market-neutral base probabilities calibrated to actual bracket geometry (RR-invariant)
+        p_base_win = float(np.clip(0.151 - (rr - 2.0) * 0.075, 0.11, 0.19))
+        base_to = 0.392
+        base_loss = max(0.35, 1.0 - p_base_win - base_to)
+        base_r_to = float(np.clip(0.325 + (rr - 2.0) * 0.20, 0.22, 0.40))
 
         sh_side = emp_meta["sh_long"] if side == "long" else emp_meta["sh_short"]
-        p_emp_side = float(sh_side.get("win_rate") or p_cal) if sh_side else p_cal
-        p_anchor = 0.75 * p_cal + 0.25 * p_emp_side
+        p_emp_side = float(sh_side.get("win_rate") or p_base_win) if sh_side else p_base_win
 
-        # Calibrated shift driven by 6-pillar alignment + carry ranker
-        delta_p = 0.11 * align_side + 0.04 * float(np.clip(ranker_r / 0.08, -1.0, 1.0))
+        delta_p = 0.12 * eff_align + 0.02 * float(np.clip(ranker_r / 0.08, -1.0, 1.0))
+        if side == "long" and eac == "crypto":
+            # Crypto longs carry structural negative-skew crash/stop-out risk; anchor base win prob conservatively
+            delta_p -= 0.008 if (eff_f8 is not None and eff_f8 <= -0.06) else 0.014
         if side == "long" and cat.get("long_penalty", 0.0) >= 24.0:
-            delta_p -= 0.06
+            delta_p -= 0.05
         if cat.get("event_risk") == "high":
             delta_p -= 0.015
-        delta_p = float(np.clip(delta_p, -0.13, 0.14))
+        delta_p = float(np.clip(delta_p, -0.12, 0.14))
 
-        p_win = float(np.clip(p_anchor + delta_p, 0.08, 0.68))
-        r_timeout = float(np.clip(base_r_to + 0.30 * align_side, -0.35, 0.85))
-        base_dist = {"win": p_anchor, "loss": max(0.05, 1.0 - p_anchor - base_to), "timeout": base_to, "r_timeout": r_timeout}
+        p_win = float(np.clip(p_base_win + delta_p, 0.05, 0.52))
+        r_timeout = float(np.clip(base_r_to + 0.22 * eff_align, -0.25, 0.45))
+        base_dist = {"win": p_base_win, "loss": base_loss, "timeout": base_to, "r_timeout": r_timeout}
         probs = model.reweight(base_dist, p_win)
 
         sp = risk.plan(
@@ -991,19 +1205,36 @@ def score_and_plan_perp(
             probs=probs,
             inst=inst_ns,
             spread_frac=tk.get("spread_frac") or 0.002,
-            funding_hourly=pos.get("kraken_funding_hourly"),
+            funding_hourly=eff_funding_hourly,
             settings=settings,
             eurusd=eurusd,
             risk_cfg=eff_risk_cfg,
             liq_buffer=liq_buffer,
             max_leverage_override=vol_lev_cap,
         )
-        p_green = float(np.clip(sp["p_win"] + sp["p_timeout"] * (0.65 if r_timeout > 0.2 else 0.35), 0.12, 0.82))
+        weighted_pillar_sum = sum(
+            PERP_PILLAR_WEIGHTS[k] * (exec_score if k == "execution" else _clip(50.0 + sgn * biases[k] * 48.0))
+            for k in PERP_PILLAR_WEIGHTS
+        ) / w_sum_all
+        score_side = round(_clip(weighted_pillar_sum - haz_side * 22.0), 1)
+        tail_adv = tail_dn if side == "long" else tail_up
+        tail_pen = max(0.0, (tail_adv - 14.0) / 35.0) + max(0.0, (atr_4h_pct - 3.8) / 14.0)
+        rank_metric = (
+            0.55 * sp["expected_r"]
+            + 0.28 * ((score_side - 50.0) / 100.0)
+            + 0.17 * ((exec_score - 50.0) / 100.0)
+            - 0.10 * tail_pen
+        )
+        p_green = float(np.clip(sp["p_win"] + sp["p_timeout"] * (0.65 if r_timeout > 0.2 else 0.35), 0.12, 0.78))
         sp.update({
             "strategy": strat,
             "strategy_label": strat_lbl,
-            "align_score": round(align_side, 3),
-            "p_cal_win": round(p_cal, 3),
+            "align_score": round(eff_align, 3),
+            "hazard_penalty": round(haz_side, 3),
+            "tail_adv_48h_pct": round(tail_adv, 2),
+            "rank_metric": round(rank_metric, 4),
+            "score_side": score_side,
+            "p_cal_win": round(p_base_win, 3),
             "p_emp_win": round(p_emp_side, 3),
             "p_green": round(p_green, 3),
             "ranker_r": round(ranker_r, 3),
@@ -1014,20 +1245,19 @@ def score_and_plan_perp(
             "est_return_roi_pct": sp["expected_roi_pct"],
         })
         plans[side] = sp
-        aligns[side] = align_side
+        aligns[side] = eff_align
 
-    # Pick stronger side by expectancy + directional alignment
+    # Pick stronger side by tail-risk-adjusted rank metric + net alignment
     best_side = max(
         ("long", "short"),
-        key=lambda sd: (plans[sd]["expected_r"] + 0.15 * aligns[sd], aligns[sd]),
+        key=lambda sd: (plans[sd]["rank_metric"], aligns[sd]),
     )
     best_plan = plans[best_side]
     sgn_best = 1 if best_side == "long" else -1
 
     # Build per-pillar 0-100 score aligned with best_side
     pillars: dict[str, dict] = {}
-    weighted_sum = 0.0
-    for k, w in PERP_PILLAR_WEIGHTS.items():
+    for k in PERP_PILLAR_WEIGHTS:
         if k == "execution":
             p_score = exec_score
             p_bias = 0.0
@@ -1035,18 +1265,19 @@ def score_and_plan_perp(
             p_bias = biases[k]
             p_score = round(_clip(50.0 + sgn_best * p_bias * 48.0), 1)
         pillars[k] = {"score": p_score, "bias": round(p_bias, 3)}
-        weighted_sum += p_score * w
 
-    score = round(_clip(weighted_sum), 1)
+    score = best_plan["score_side"]
 
     flags: list[str] = list(best_plan.get("flags") or [])
     spread_pct = (tk.get("spread_frac") or 0.0) * 100.0
     wide_spread = spread_pct >= 0.65
     illiquid = vol_usd < settings.min_volume_usd or best_plan["notional_usd"] > 0.02 * max(vol_usd, 1.0)
-    atr_4h_pct = float(cm.get("atr_4h_pct") or ((tech.get("atr_pct")) if tech.get("ok") else 0.0) or 0.0)
     ann_vol_30d = float(cm.get("ann_vol_30d") or 0.0)
-    extreme_vol = atr_4h_pct >= 12.0 or ann_vol_30d >= 160.0
+    extreme_vol = atr_4h_pct >= 7.5 or ann_vol_30d >= 140.0
+    extreme_tail = best_plan["tail_adv_48h_pct"] >= 28.0
+    liq_too_close = (best_plan.get("liq_buffer_ratio") or 0.0) < 1.6 or best_plan["stop_pct"] > 14.5
     oi_kraken = float(pos.get("oi_usd_kraken") or 0.0)
+    oi_tot = float(pos.get("oi_usd_total") or oi_kraken or 0.0)
     thin_kraken_oi = 0.0 < oi_kraken < 100_000 and vol_usd < 2_000_000
     has_tail_event = bool(cat.get("has_tail_event"))
     cross_f8 = pos.get("cross_funding_8h_pct")
@@ -1054,6 +1285,39 @@ def score_and_plan_perp(
     global_squeeze_conflict = (
         (best_side == "short" and cross_f8 is not None and cross_f8 <= -0.15 and pos_score >= 0.45)
         or (best_side == "long" and cross_f8 is not None and cross_f8 >= 0.15 and pos_score <= -0.45)
+    )
+
+    short_exhausted = best_side == "short" and (
+        (vs_sma50 is not None and vs_sma50 <= -35.0)
+        or (rsi_1d is not None and rsi_1d <= 25.0)
+        or (
+            rsi_1d is not None
+            and rsi_1d <= 29.0
+            and pir <= 8.0
+            and reb7 <= 5.0
+            and vs_ema4 is not None
+            and vs_ema4 <= -1.2
+        )
+    )
+    short_active_squeeze = best_side == "short" and (
+        (vs_ema4 is not None and vs_ema4 >= 2.0)
+        or ret_24h >= 12.0
+        or (crash_retrace >= 75.0 and ret_24h >= 5.0)
+    )
+    short_crowded_funding = best_side == "short" and eff_f8 is not None and eff_f8 <= -0.015
+    short_opp_global_pos = best_side == "short" and (
+        pos_score >= 0.25 and ((0.0 < oi_kraken < 500_000) or (oi_tot > 0.0 and (oi_kraken / oi_tot) < 0.05))
+    )
+    short_low_float_trap = best_side == "short" and bool(
+        cat.get("low_float_squeeze_risk") and (vol_usd < 1_000_000 or (0.0 < oi_kraken < 500_000))
+    )
+
+    long_blowoff_top = best_side == "long" and (ret_7d >= 45.0 or z_5d >= 4.0)
+    long_falling_knife = best_side == "long" and (
+        eac == "crypto" and (t_score <= 0.25 or m_score < 0.0) and not bluechip_neg_fund_ok
+    )
+    long_crowded_funding = best_side == "long" and (
+        eff_f8 is not None and eff_f8 > (0.015 if eac in ("stock", "index", "commodity") else -0.025)
     )
 
     if wide_spread:
@@ -1065,7 +1329,15 @@ def score_and_plan_perp(
         flags.append(f"Thin Kraken open interest (${oi_kraken:,.0f}) — slippage & local funding distortion risk")
     if extreme_vol:
         flags.append(
-            f"Extreme 4h volatility ({atr_4h_pct:.1f}% ATR / {ann_vol_30d:.0f}% ann. vol) exceeds 16% stop cap (<1.35× ATR)"
+            f"Extreme 4h volatility ({atr_4h_pct:.1f}% ATR / {ann_vol_30d:.0f}% ann. vol) exceeds safe leverage stop range"
+        )
+    if extreme_tail:
+        flags.append(
+            f"Extreme 48h historical tail excursion ({best_plan['tail_adv_48h_pct']:.1f}% 95th-pct) carries severe gap/liquidation risk"
+        )
+    if liq_too_close:
+        flags.append(
+            f"Stop distance ({best_plan['stop_pct']:.1f}%) or liquidation buffer ({best_plan.get('liq_buffer_ratio')}x) outside safe limits"
         )
     if has_tail_event:
         flags.append("Active security exploit, trading halt, or insolvency tail event — binary gap risk")
@@ -1073,6 +1345,25 @@ def score_and_plan_perp(
         flags.append(
             f"Opposing global positioning (cross funding {cross_f8:+.3f}%/8h, pos score {pos_score:+.2f}) — high squeeze risk"
         )
+    if short_exhausted:
+        flags.append("Oversold crash-floor exhaustion (deep below 50d SMA / low 1d RSI near range floor) — severe short-squeeze risk")
+    if short_active_squeeze:
+        flags.append("Active short squeeze (+24h / extended above 4h EMA) — do not step in front of vertical momentum")
+    if short_crowded_funding:
+        flags.append(f"Effective funding is negative ({eff_f8:+.3f}%/8h) — shorts are crowded and paying longs")
+    if short_opp_global_pos:
+        flags.append("Global positioning is bullish while Kraken OI share is thin — local funding distortion risk")
+    if short_low_float_trap:
+        flags.append("Low-float / high-FDV token with thin liquidity — elevated vertical short-squeeze risk")
+    if long_blowoff_top:
+        flags.append("Parabolic 7d / 5d z-score blow-off extension — high pullback & liquidation risk for longs")
+    if long_falling_knife:
+        flags.append("Active downtrend without blue-chip negative-funding squeeze fuel — falling-knife long blocked")
+    if long_crowded_funding:
+        if eac == "crypto":
+            flags.append(f"Effective funding ({eff_f8:+.3f}%/8h) lacks negative-funding squeeze edge for leveraged crypto longs")
+        else:
+            flags.append(f"Effective funding ({eff_f8:+.3f}%/8h) is unfavourable for leveraged longs")
     if not inst.get("region_ok"):
         flags.append("Not tradeable in your configured Kraken region")
     if tk.get("suspended"):
@@ -1095,10 +1386,52 @@ def score_and_plan_perp(
         risk_blockers.append("extreme global squeeze conflict")
     if extreme_vol:
         risk_blockers.append("extreme 4h volatility")
+    if extreme_tail:
+        risk_blockers.append("extreme 48h tail risk")
+    if liq_too_close:
+        risk_blockers.append("tight liquidation buffer")
     if wide_spread:
         risk_blockers.append(f"wide spread ({spread_pct:.2f}%)")
     if illiquid or thin_kraken_oi:
         risk_blockers.append("thin Kraken liquidity")
+    if short_exhausted:
+        risk_blockers.append("oversold floor exhaustion")
+    if short_active_squeeze:
+        risk_blockers.append("active short squeeze")
+    if short_crowded_funding:
+        risk_blockers.append("negative funding short crowd")
+    if short_opp_global_pos:
+        risk_blockers.append("bullish global positioning vs thin Kraken OI")
+    if short_low_float_trap:
+        risk_blockers.append("low-float squeeze trap")
+    if long_blowoff_top:
+        risk_blockers.append("parabolic blow-off extension")
+    if long_falling_knife:
+        risk_blockers.append("falling-knife downtrend")
+    if long_crowded_funding:
+        risk_blockers.append("insufficient negative funding edge on crypto long" if eac == "crypto" else "positive funding drag on long")
+
+    crypto_long_strong_ok = (
+        best_side != "long"
+        or eac != "crypto"
+        or (
+            eff_f8 is not None
+            and eff_f8 <= -0.03
+            and (mkt_prior >= 0.0 or bluechip_neg_fund_ok)
+        )
+    )
+    strong_ok = (
+        vol_usd >= 500_000
+        and (oi_kraken <= 0.0 or oi_kraken >= 250_000)
+        and atr_4h_pct < 5.0
+        and ann_vol_30d < 115.0
+        and best_plan["tail_adv_48h_pct"] < 22.0
+        and spread_pct <= 0.35
+        and not funding_dislocated
+        and best_plan["hazard_penalty"] <= 0.08
+        and crypto_long_strong_ok
+        and min(pillars["dislocation"]["score"], pillars["positioning"]["score"], pillars["technical"]["score"]) >= 40.0
+    )
 
     if tk.get("suspended") or not cm.get("ok"):
         tier, tier_reason = "no_edge", "Suspended or insufficient candle history"
@@ -1113,14 +1446,14 @@ def score_and_plan_perp(
             tier = "no_edge"
             tier_reason = f"Blocked due to {blocker_txt} with insufficient edge"
         rec_side = "none"
-    elif exp_r >= 0.12 and ev_eur > 0 and score >= 64.0 and align_best >= 0.18:
+    elif strong_ok and exp_r >= 0.08 and ev_eur > 0 and score >= 63.0 and align_best >= 0.22:
         tier = "strong_trade"
         tier_reason = (
-            f"High-conviction {best_side.upper()} edge ({exp_r:+.2f}R, EV {ev_eur:+.2f} €) across crash dislocation, "
-            f"derivatives positioning, and technical/fundamental alignment"
+            f"High-conviction {best_side.upper()} edge ({exp_r:+.2f}R, EV {ev_eur:+.2f} €) with clean liquidity, "
+            f"contained 48h tail risk, and multi-pillar consensus"
         )
         rec_side = best_side
-    elif exp_r >= 0.04 and ev_eur > 0 and score >= 52.0 and align_best >= 0.08:
+    elif exp_r >= 0.04 and ev_eur > 0 and score >= 56.0 and align_best >= 0.14:
         tier = "tactical_trade"
         tier_reason = (
             f"Actionable tactical {best_side.upper()} setup ({exp_r:+.2f}R, EV {ev_eur:+.2f} €) with favourable "
@@ -1273,6 +1606,7 @@ def build_perp_portfolio(ranked: list[dict], settings: Settings) -> dict:
     skipped: list[dict] = []
     used_margin = 0.0
     total_loss = 0.0
+    group_side_counts: dict[tuple[str, str], int] = {}
 
     for item in ranked:
         if len(chosen) >= settings.max_positions:
@@ -1289,6 +1623,15 @@ def build_perp_portfolio(ranked: list[dict], settings: Settings) -> dict:
             skipped.append({"symbol": item["symbol"], "display": item["display"], "reason": "30% combined stop-loss cap reached"})
             continue
 
+        grp = item.get("group") or perp_group_name(item["inst"])
+        if group_side_counts.get((grp, side), 0) >= 2:
+            skipped.append({
+                "symbol": item["symbol"],
+                "display": item["display"],
+                "reason": f"max 2 {side} positions in {grp}",
+            })
+            continue
+
         corr_with = None
         a = rets.get(item["symbol"])
         if a is not None:
@@ -1300,7 +1643,7 @@ def build_perp_portfolio(ranked: list[dict], settings: Settings) -> dict:
                     m = min(len(a), len(b_ret))
                     if m >= 24:
                         r = float(np.corrcoef(a[-m:], b_ret[-m:])[0, 1])
-                        if np.isfinite(r) and r > 0.78:
+                        if np.isfinite(r) and r > 0.65:
                             corr_with = (c["display"], r)
                             break
         if corr_with:
@@ -1316,7 +1659,7 @@ def build_perp_portfolio(ranked: list[dict], settings: Settings) -> dict:
             "display": item["display"],
             "name": item.get("name") or item["display"],
             "asset_class": effective_asset_class(item["inst"]),
-            "group": item.get("group") or perp_group_name(item["inst"]),
+            "group": grp,
             "side": side,
             "tier": tier,
             "archetype": item.get("archetype", ""),
@@ -1342,6 +1685,7 @@ def build_perp_portfolio(ranked: list[dict], settings: Settings) -> dict:
             "max_hold_h": p["max_hold_h"],
             "strategy_label": p.get("strategy_label", ""),
         })
+        group_side_counts[(grp, side)] = group_side_counts.get((grp, side), 0) + 1
         used_margin += p["margin_eur"]
         total_loss += p["max_loss_eur"]
 

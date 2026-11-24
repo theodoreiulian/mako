@@ -520,7 +520,7 @@ def classify_perp_sub_regime(macro_data: dict, fng: dict, perp_pulse: dict, btc_
             "Avoid chasing extended +15-30% intraday rips into resistance; favor lagging oversold longs with "
             "negative funding and fade overextended weak/crowded-long dead-cat bounces."
         )
-        liq_buffer = 2.0
+        liq_buffer = 2.2
         vol_lev_factor = 1.0
         short_fade_bonus = True
     elif vix_c >= 32.0 or sev >= 70:
@@ -530,7 +530,7 @@ def classify_perp_sub_regime(macro_data: dict, fng: dict, perp_pulse: dict, btc_
             "Respect trend breakdowns on weak/leveraged contracts; scale selectively into capitulated longs "
             "at structural support with negative funding and wide volatility stops."
         )
-        liq_buffer = 2.1
+        liq_buffer = 2.3
         vol_lev_factor = 0.85
         short_fade_bonus = False
     elif (fng_val is not None and fng_val <= 25) or btc_7d_v <= -10.0:
@@ -540,21 +540,21 @@ def classify_perp_sub_regime(macro_data: dict, fng: dict, perp_pulse: dict, btc_
             "Crypto sentiment washed out while TradFi VIX stays contained; favor BTC/major squeeze longs "
             "on negative funding and fade weak high-FDV altcoin dead-cat bounces."
         )
-        liq_buffer = 1.9
+        liq_buffer = 2.1
         vol_lev_factor = 0.90
         short_fade_bonus = False
     elif vix_c >= 22.0 or sev >= 45:
         sub = "high_vol_correction"
         label = "High-Volatility Correction"
         stance = "Selective long/short perpetual positioning with volatility-scaled leverage and strict stops."
-        liq_buffer = 1.8
+        liq_buffer = 2.1
         vol_lev_factor = 0.95
         short_fade_bonus = False
     else:
         sub = "normal"
         label = "Normal / Post-Bounce Stabilization"
         stance = "Standard two-sided perpetual selection driven by funding carry, technical trend, and catalysts."
-        liq_buffer = 1.6
+        liq_buffer = 2.0
         vol_lev_factor = 1.0
         short_fade_bonus = False
 
