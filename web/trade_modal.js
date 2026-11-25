@@ -315,7 +315,7 @@ class InteractivePriceChart {
 
     // Gridlines + Y-axis labels
     const step = niceStep((hi - lo) / 6);
-    ctx.font = "10.5px IBM Plex Mono, monospace";
+    ctx.font = "10.5px JetBrains Mono, IBM Plex Mono, monospace";
     ctx.textAlign = "left";
     for (let px = Math.ceil(lo / step) * step; px <= hi; px += step) {
       const yy = Math.round(yOf(px)) + 0.5;
@@ -422,15 +422,13 @@ class InteractivePriceChart {
       ctx.stroke();
       ctx.restore();
 
-      // Right-axis tag pill
+      // Right-axis tag block
       const tagH = 16;
       const tagY = Math.max(t, Math.min(t + plotH - tagH, ty - tagH / 2));
       ctx.fillStyle = lv.color;
-      ctx.beginPath();
-      ctx.roundRect(l + plotW + 2, tagY, r - 4, tagH, 3);
-      ctx.fill();
+      ctx.fillRect(l + plotW + 2, tagY, r - 4, tagH);
       ctx.fillStyle = "#111";
-      ctx.font = "600 10px IBM Plex Mono, monospace";
+      ctx.font = "600 10px JetBrains Mono, IBM Plex Mono, monospace";
       ctx.textAlign = "left";
       const txt = `${lv.label} ${fmtPx(lv.price).replace("$", "")}`;
       ctx.fillText(txt.slice(0, lv.draggable ? 13 : 15), l + plotW + 5, tagY + 11.5);
@@ -469,7 +467,7 @@ class InteractivePriceChart {
       ctx.fillStyle = "#3f3f46";
       ctx.fillRect(l + plotW + 2, this.hoverY - 8, r - 4, 16);
       ctx.fillStyle = textCol;
-      ctx.font = "10px IBM Plex Mono, monospace";
+      ctx.font = "10px JetBrains Mono, IBM Plex Mono, monospace";
       ctx.textAlign = "left";
       ctx.fillText(fmtPx(hPx).replace("$", ""), l + plotW + 5, this.hoverY + 3.5);
 
