@@ -39,6 +39,23 @@ Exits are rebuilt from history, so accuracy does not depend on when the tick run
 sleeps through a stop still books it at the right minute. Kraken keeps at least 90 days of 1m
 mark history.
 
+## Offline and asleep
+
+The Mac is off the network for hours every day. None of this changes the result:
+
+| Situation | What happens |
+|---|---|
+| Asleep through ticks | launchd runs the missed tick once on wake. The tick then waits up to 2 min for Kraken to answer, because Wi-Fi is usually still reconnecting. |
+| No network at all | The tick records an offline heartbeat and exits 0. The ledger is not touched. |
+| Network drops mid-tick | A position whose candles, funding or time-stop price can't be fetched is left exactly as it was, cursors included, and the next tick redoes it from the same minute. A pending shadow stays pending. A failure is never booked as a fact: no "zero funding", no "book too thin", no time stop over minutes that weren't checked. |
+| Funding | Booked up to the last hourly rate actually received, so a rate published late, or one missed while offline, is still booked. A close waits up to 2h for the last hour's rate to appear. |
+| Scan slot missed | The 16:00 UTC scan runs at the first online tick within `scan_catchup_h` (default 12h) of the slot, even past midnight UTC. After that it is skipped. |
+| Asleep or stalled mid-scan | A scan taking more than 20 min of wall-clock time is discarded (status `failed`) and redone, so a book is never traded on prices that are hours old. All order books are fetched before anything is opened: if that fails, nothing opens and the scan is retried. |
+| Mark price missing for an open position | No equity snapshot and no scan: equity would otherwise be built on entry prices. |
+
+`report` opens with a health line: last successful tick, failed/offline ticks since then, the
+longest gap between equity snapshots, and the code revision that is running.
+
 **Shadow book.** Every strong, tactical and watch recommendation from every scan, traded or
 not, is also replayed on 1h bars once its hold window ends (same rules as
 `backtest/perp_replay.py`). This answers selection questions that a 4-slot book is too small
@@ -48,7 +65,7 @@ to answer on its own.
 
 ```
 uv run python -m remora.paper init --capital 200          # once
-uv run python -m remora.paper install-schedule --every 30 # launchd: tick every 30 min
+uv run python -m remora.paper install-schedule --every 30 # deploy HEAD + launchd tick every 30 min
 uv run python -m remora.paper tick [--force-scan]         # settle, resolve shadows, scan once a day (16:00 UTC)
 uv run python -m remora.paper report [--json]             # performance and calibration
 uv run python -m remora.paper losers                      # worst trades with pillars, flags, AI, regime
@@ -56,8 +73,13 @@ uv run python -m remora.paper show <id>                   # one trade: full scan
 uv run python -m remora.paper uninstall-schedule
 ```
 
-The launchd job runs from the checkout where `install-schedule` was last run. Re-run it from
-the main checkout after merging. Logs are in `~/.remora/paper/paper.log`.
+`install-schedule` deploys a snapshot of a commit (`--ref`, default `HEAD`; uncommitted
+changes are not included) to `~/.remora/paper/runtime/<rev>/`, with its own venv. launchd runs
+that venv's python directly. The job therefore does not depend on `uv run`, which may want the
+network, or on a worktree that can be deleted or switched to another branch. It also stays off
+the iCloud-synced Desktop, whose files macOS may evict and only fetch back when online. After
+merging a change to the paper account or the scanner, re-run `install-schedule` from the main
+checkout. Logs are in `~/.remora/paper/paper.log`. Each tick line ends with `[code <rev>]`.
 
 ## Studying it
 

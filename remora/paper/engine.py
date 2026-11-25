@@ -21,6 +21,18 @@ Exit, rebuilt minute by minute from Kraken's 1m MARK candles (what Kraken trigge
   deposit stays EUR collateral, so equity in EUR also moves with EUR/USD, as on Kraken.
 
 Because exits are rebuilt from history, the result does not depend on when `tick` runs.
+
+Offline / asleep (the Mac is off the network several hours a day):
+  - a tick first waits up to ONLINE_WAIT_S for Kraken to answer (launchd fires the missed tick
+    the moment the lid opens, before Wi-Fi is back); if it never does, the tick records an
+    offline heartbeat and exits cleanly, changing nothing;
+  - any data fetch that fails mid-tick leaves that position / shadow untouched (no cursor moves)
+    so the next tick redoes it from the same point. A failure is never booked as a fact
+    (no "zero funding", no "book too thin", no time stop over unchecked minutes);
+  - funding is booked up to the last hourly rate actually received, never up to "now";
+  - a scan missed while offline is caught up at the first online tick within scan_catchup_h of
+    its 16:00 UTC slot; a scan the machine slept through (> SCAN_STALE_S wall clock) is thrown
+    away and redone, so a book is never executed on hours-old prices.
 """
 
 from __future__ import annotations
@@ -30,14 +42,14 @@ import json
 import logging
 import math
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import numpy as np
 
 from .. import storage
 from ..config import Settings
-from ..net import Fetcher, safe
+from ..net import Fetcher
 from ..sources import kraken as kraken_fut
 from . import ledger, market
 
@@ -46,11 +58,19 @@ log = logging.getLogger("remora.paper")
 DEFAULT_CONFIG = {
     "start_capital_eur": 200.0,
     "scan_hour_utc": 16,  # one scan a day, from this UTC hour (the replay decided at 16:00 UTC)
+    "scan_catchup_h": 12,  # a slot missed while offline still runs if the machine is back within this
     "time_stop": True,  # close at max_hold_h, as the plan prescribes
     "settings": {},  # overrides of remora.config.Settings for the paper scans
 }
 SHADOW_TIERS = ("strong_trade", "tactical_trade", "watch")
 MIN_SLIP = 0.0001
+ONLINE_WAIT_S = 120  # how long a tick waits for the network after wake before giving up
+SCAN_STALE_S = 20 * 60  # wall clock a scan may take before its book is considered stale
+FUNDING_LAG_S = 2 * 3600  # how long to hold a close while the last hour's funding rate is unpublished
+
+
+class Offline(RuntimeError):
+    """Kraken could not be reached; the tick changes nothing."""
 
 
 # ------------------------------------------------------------------ pure pieces (tested)
@@ -88,7 +108,7 @@ def find_exit(side: str, stop: float, target: float, liq: float, mark: dict, sta
         adv = (1 - l[j] / entry) if long else (h[j] / entry - 1)
         fav = (h[j] / entry - 1) if long else (1 - l[j] / entry)
         mae, mfe = max(mae, adv * 100), max(mfe, fav * 100)
-        last_end = t[j] + 60
+        last_end = float(t[j]) + 60
         ev = None
         if long:
             if o[j] <= liq:
@@ -205,39 +225,68 @@ def valuation(tickers: dict, eurusd: float) -> dict:
     bal = ledger.balances()
     cash_eur, cash_usd = bal.get("EUR", 0.0), bal.get("USD", 0.0)
     unreal = used = 0.0
+    missing = []
     open_pos = ledger.open_positions()
     for p in open_pos:
         tk = tickers.get(p["symbol"]) or {}
+        if not (tk.get("markPrice") or tk.get("last")):
+            missing.append(p["symbol"])
         mark = float(tk.get("markPrice") or tk.get("last") or p["entry_px"])
         sgn = 1 if p["side"] == "long" else -1
         unreal += sgn * p["qty"] * (mark - p["entry_px"])
         used += p["margin_usd"]
     eq = cash_eur + (cash_usd + unreal) / eurusd
     return {"equity_eur": eq, "cash_eur": cash_eur, "cash_usd": cash_usd, "unrealized_usd": unreal,
-            "margin_used_usd": used, "open_n": len(open_pos), "eurusd": eurusd}
+            "margin_used_usd": used, "open_n": len(open_pos), "eurusd": eurusd, "missing_marks": missing}
 
 
 # ------------------------------------------------------------------ settle open positions
 
-async def _apply_funding(f: Fetcher, pos: dict, until: float, c) -> float:
-    rates = await safe(market.funding(f, pos["symbol"]), [], f"funding {pos['symbol']}")
+async def _fetch_funding(f: Fetcher, symbol: str) -> list[tuple[float, float]] | None:
+    """Hourly funding history, or None if it could not be fetched (never [] on failure)."""
+    try:
+        return await market.funding(f, symbol)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("funding %s unavailable (%s); retrying next tick", symbol, exc)
+        return None
+
+
+def _funding_lagging(pos: dict, rates: list[tuple[float, float]], until: float, now: float) -> bool:
+    """True if the hourly rate for the last full hour before `until` should exist but has not been
+    published yet. Closing now would drop that hour for good, so the close waits a tick."""
+    boundary = math.floor(until / 3600) * 3600
+    frm = pos["funding_until"] or pos["opened_at"]
+    if boundary <= frm or now - boundary > FUNDING_LAG_S:
+        return False
+    return not any(ts >= boundary for ts, _ in rates)
+
+
+def _book_funding(pos: dict, rates: list[tuple[float, float]], until: float, c) -> float:
+    """Book every hourly rate in (funding_until, until]. The cursor moves to the last rate booked,
+    not to `until`, so a rate Kraken publishes late is still booked next tick."""
     sgn = 1 if pos["side"] == "long" else -1
     frm = pos["funding_until"] or pos["opened_at"]
-    paid = 0.0
-    for ts, rate in rates:
+    cursor, paid = frm, 0.0
+    for ts, rate in sorted(rates):
         if frm < ts <= until:
             amt = -sgn * pos["qty"] * rate
             paid += amt
+            cursor = ts
             ledger.add_cash("funding", "USD", amt, pos["id"], f"{pos['symbol']} {rate:+.6g}", ts=ts, c=c)
     total = (pos["funding_usd"] or 0.0) + paid
-    c.execute("UPDATE positions SET funding_usd=?, funding_until=? WHERE id=?", (total, until, pos["id"]))
-    pos["funding_usd"], pos["funding_until"] = total, until
+    c.execute("UPDATE positions SET funding_usd=?, funding_until=? WHERE id=?", (total, cursor, pos["id"]))
+    pos["funding_usd"], pos["funding_until"] = total, cursor
     return paid
 
 
 async def _time_exit_px(f: Fetcher, symbol: str, deadline: float, mark: dict) -> float:
+    """Trade price at the deadline minute; NaN (= retry next tick) if it cannot be fetched."""
     m0 = math.floor(deadline / 60) * 60
-    tr = await safe(market.candles_1m(f, symbol, m0, m0 + 600, kind="trade"), market.EMPTY, f"trade 1m {symbol}")
+    try:
+        tr = await market.candles_1m(f, symbol, m0, m0 + 600, kind="trade")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("trade 1m %s unavailable (%s); time stop retried next tick", symbol, exc)
+        return float("nan")
     if len(tr["t"]):
         return float(tr["o"][0])
     prior = mark["t"] < deadline
@@ -247,14 +296,23 @@ async def _time_exit_px(f: Fetcher, symbol: str, deadline: float, mark: dict) ->
 
 
 async def settle_open(f: Fetcher, now: float, taker_fee: float, eurusd: float) -> list[dict]:
+    """Walk every open position forward from where the last tick stopped. A position whose data
+    cannot be fetched is left exactly as it was; the next tick picks it up from the same minute."""
     cfg = config()
     closed = []
     for pos in ledger.open_positions():
         start = pos["checked_until"] or (math.ceil(pos["opened_at"] / 60) * 60)
         horizon = min(now, pos["deadline_ts"]) if cfg["time_stop"] else now
-        mark = await safe(market.candles_1m(f, pos["symbol"], start, horizon, kind="mark"), market.EMPTY, f"mark 1m {pos['symbol']}")
-        if not len(mark["t"]):
-            mark = await safe(market.candles_1m(f, pos["symbol"], start, horizon, kind="trade"), market.EMPTY, f"trade 1m {pos['symbol']}")
+        try:
+            mark = await market.candles_1m(f, pos["symbol"], start, horizon, kind="mark")
+            if not len(mark["t"]):  # genuinely no mark history: fall back to trades
+                mark = await market.candles_1m(f, pos["symbol"], start, horizon, kind="trade")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("#%s %s: 1m candles unavailable (%s); retrying next tick", pos["id"], pos["symbol"], exc)
+            continue
+        rates = await _fetch_funding(f, pos["symbol"])
+        if rates is None:
+            continue
         # only bars that have fully closed
         done = mark["t"] + 60 <= now
         mark = {k: v[done] for k, v in mark.items()}
@@ -262,16 +320,20 @@ async def settle_open(f: Fetcher, now: float, taker_fee: float, eurusd: float) -
                        pos["deadline_ts"] if cfg["time_stop"] else float("inf"), pos["entry_px"],
                        pos["mae_pct"] or 0.0, pos["mfe_pct"] or 0.0)
         reason, trig, exit_ts = ev["reason"], ev.get("trigger_px"), ev.get("ts")
-        # Time-stop only once every minute up to the deadline was checked, so a failed candle
-        # fetch can never hide a stop-out (after a day, accept a gap in Kraken's data).
+        # Time-stop only once every minute up to the deadline was checked, so a gap in the data can
+        # never hide a stop-out (after a day, accept a gap in Kraken's own data: the fetch above
+        # succeeded, so this is not a network failure).
         walked = max(start, ev["until"]) >= pos["deadline_ts"] - 120 or now > pos["deadline_ts"] + 86400
         if reason is None and cfg["time_stop"] and walked and now >= pos["deadline_ts"] + 60:
             reason, exit_ts = "time", pos["deadline_ts"]
             trig = await _time_exit_px(f, pos["symbol"], pos["deadline_ts"], mark)
             if not math.isfinite(trig):
-                reason = None  # no price yet; retry next tick
+                continue  # no price yet; leave the position untouched and retry next tick
+        if reason and _funding_lagging(pos, rates, exit_ts, now):
+            log.info("#%s %s: %s at %s, waiting for the last funding rate", pos["id"], pos["symbol"], reason, exit_ts)
+            continue
         with ledger.conn() as c:
-            await _apply_funding(f, pos, exit_ts if reason else now, c)
+            _book_funding(pos, rates, exit_ts if reason else now, c)
             c.execute("UPDATE positions SET checked_until=?, mae_pct=?, mfe_pct=? WHERE id=?",
                       (max(start, ev["until"]), ev["mae"], ev["mfe"], pos["id"]))
             if reason:
@@ -298,9 +360,13 @@ async def resolve_shadows(f: Fetcher, now: float, taker_fee: float) -> int:
     n = 0
     fund_cache: dict[str, list] = {}
     for s in pend:
-        k1h = await safe(market.candles(f, s["symbol"], "1h", s["ts"] - 7200, s["deadline_ts"] + 7200), market.EMPTY, "shadow 1h")
-        if s["symbol"] not in fund_cache:
-            fund_cache[s["symbol"]] = await safe(market.funding(f, s["symbol"]), [], "shadow funding")
+        try:
+            k1h = await market.candles(f, s["symbol"], "1h", s["ts"] - 7200, s["deadline_ts"] + 7200)
+            if s["symbol"] not in fund_cache:
+                fund_cache[s["symbol"]] = await market.funding(f, s["symbol"])
+        except Exception as exc:  # noqa: BLE001 - most likely offline: stop here, the rest waits too
+            log.warning("shadow resolution paused (%s); %d left for the next tick", exc, len(pend) - n)
+            break
         sgn = 1 if s["side"] == "long" else -1
         feats = json.loads(s["features"] or "{}")
         spread = float(feats.get("spread_frac") or 0.002)
@@ -351,6 +417,15 @@ async def execute_book(f: Fetcher, scan_id: int, res: dict, settings: Settings, 
     used_usd = val["margin_used_usd"]
     open_risk_eur = sum(json.loads(p["plan"]).get("max_loss_eur", 0.0) for p in open_pos)
     opened, skipped = [], []
+    if val["missing_marks"]:
+        raise Offline(f"no mark price for open {', '.join(val['missing_marks'])}: equity unknown")
+    # Every order book up front: if the network drops here, nothing has been opened yet and the
+    # whole scan is retried next tick instead of the trade being logged as "book too thin".
+    syms = list(dict.fromkeys(c["symbol"] for c in book if c["symbol"] not in held))
+    try:
+        books = dict(zip(syms, await asyncio.gather(*(market.order_book(f, x) for x in syms))))
+    except Exception as exc:  # noqa: BLE001
+        raise Offline(f"order book unavailable: {exc}") from exc
 
     def skip(card, reason):
         skipped.append({"symbol": card["symbol"], "side": card["side"], "reason": reason})
@@ -372,7 +447,7 @@ async def execute_book(f: Fetcher, scan_id: int, res: dict, settings: Settings, 
             skip(card, "30% combined stop-loss cap (incl. open positions)")
             continue
         qty = float(plan["qty"])
-        ob = await safe(market.order_book(f, sym), {"bids": [], "asks": []}, f"book {sym}")
+        ob = books[sym]
         levels = ob["asks"] if side == "long" else ob["bids"]
         vwap, filled = walk_book(levels, qty)
         if not vwap or filled < qty * 0.999:
@@ -460,40 +535,89 @@ async def execute_book(f: Fetcher, scan_id: int, res: dict, settings: Settings, 
 
 # ------------------------------------------------------------------ one tick
 
+def scan_slot(now: float) -> float:
+    """Start of the current daily scan slot: the latest scan_hour_utc at or before `now`."""
+    d = datetime.fromtimestamp(now, timezone.utc)
+    slot = d.replace(hour=int(config()["scan_hour_utc"]), minute=0, second=0, microsecond=0)
+    if slot > d:
+        slot -= timedelta(days=1)
+    return slot.timestamp()
+
+
 def scan_due(now: float) -> bool:
-    cfg = config()
-    last = ledger.last_scan()
-    today = datetime.fromtimestamp(now, timezone.utc)
-    if today.hour < int(cfg["scan_hour_utc"]):
+    """One scan per slot. A slot missed while the machine was offline or asleep runs at the first
+    online tick, as long as that is within scan_catchup_h of the slot start; after that it is
+    skipped (the next slot is closer than the missed one)."""
+    slot = scan_slot(now)
+    if now - slot > float(config()["scan_catchup_h"]) * 3600:
         return False
-    if not last:
-        return True
-    last_day = datetime.fromtimestamp(last["started_at"], timezone.utc).date()
-    return last_day < today.date()
+    last = ledger.last_scan()
+    return not last or last["started_at"] < slot
 
 
-async def tick(force_scan: bool = False, no_scan: bool = False) -> dict:
+async def wait_online(f: Fetcher, max_wait: float = ONLINE_WAIT_S) -> tuple[float, dict]:
+    """EUR/USD and the Kraken Futures tickers, retrying for up to `max_wait` seconds (wall clock)
+    so a tick fired the moment the Mac wakes survives Wi-Fi taking a while to come back."""
+    t0, last_exc = time.time(), None
+    while True:
+        try:
+            eurusd, tickers = await asyncio.gather(kraken_fut.get_eurusd(f), kraken_fut.get_tickers(f))
+            if eurusd and tickers:
+                return float(eurusd), tickers
+            last_exc = RuntimeError("empty EUR/USD or tickers")
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+        if time.time() - t0 >= max_wait:
+            raise Offline(f"Kraken unreachable for {max_wait:.0f}s: {last_exc}")
+        await asyncio.sleep(10)
+
+
+def heartbeat(ok: bool, note: str = "") -> None:
+    h = ledger.get_meta("health") or {}
+    now = time.time()
+    h["last_attempt"] = now
+    if ok:
+        h["last_ok"] = now
+        h["failed_since_ok"] = 0
+    else:
+        h["failed_since_ok"] = int(h.get("failed_since_ok") or 0) + 1
+        h["last_failure"] = now
+        h["last_failure_note"] = note[:500]
+    ledger.set_meta("health", h)
+
+
+async def tick(force_scan: bool = False, no_scan: bool = False, online_wait: float = ONLINE_WAIT_S) -> dict:
     cfg = ensure_account()
     taker = float((cfg.get("settings") or {}).get("taker_fee") or Settings().taker_fee)
     f = Fetcher()
     out: dict[str, Any] = {}
     try:
+        try:
+            eurusd, _ = await wait_online(f, online_wait)
+        except Offline as exc:
+            log.info("offline, nothing changed: %s", exc)
+            heartbeat(False, f"offline: {exc}")
+            return {"offline": str(exc)}
         now = time.time()
-        eurusd = await safe(kraken_fut.get_eurusd(f), None, "eurusd")
-        if not eurusd:
-            raise RuntimeError("no EUR/USD rate")
         out["closed"] = await settle_open(f, now, taker, eurusd)
         out["shadows_resolved"] = await resolve_shadows(f, now, taker)
 
-        if force_scan or (not no_scan and scan_due(now)):
+        # fresh clock: the machine may have slept during settlement
+        if force_scan or (not no_scan and scan_due(time.time())):
             tickers = await kraken_fut.get_tickers(f)
-            eq = valuation(tickers, eurusd)["equity_eur"]
+            val = valuation(tickers, eurusd)
             with ledger.conn() as c:
                 scan_id = c.execute("INSERT INTO scans(started_at, status, equity_eur, eurusd) VALUES (?,?,?,?)",
-                                    (time.time(), "running", eq, eurusd)).lastrowid
+                                    (time.time(), "running", val["equity_eur"], eurusd)).lastrowid
+            t0 = time.time()
             try:
-                res = await run_scan(eq)
-                s = paper_settings(eq)
+                if val["missing_marks"]:
+                    raise Offline(f"no mark price for open {', '.join(val['missing_marks'])}: equity unknown")
+                res = await run_scan(val["equity_eur"])
+                if time.time() - t0 > SCAN_STALE_S:  # wall clock: includes time asleep
+                    raise Offline(f"scan took {(time.time() - t0) / 60:.0f} min (machine asleep or network stalled):"
+                                  " book is stale, redoing next tick")
+                s = paper_settings(val["equity_eur"])
                 ex = await execute_book(f, scan_id, res, s, eurusd)
                 with ledger.conn() as c:
                     c.execute("UPDATE scans SET finished_at=?, status='done', settings=?, summary_gz=?, results_gz=?,"
@@ -502,19 +626,28 @@ async def tick(force_scan: bool = False, no_scan: bool = False) -> dict:
                                ledger.gz([_compact_row(r) for r in res["results"]]), ex["book"], len(ex["opened"]), scan_id))
                 out["scan"] = {"id": scan_id, **ex}
             except Exception as exc:  # noqa: BLE001
-                log.exception("paper scan failed")
+                if isinstance(exc, Offline):
+                    log.warning("paper scan aborted, retried next tick: %s", exc)
+                else:
+                    log.exception("paper scan failed")
                 with ledger.conn() as c:
                     c.execute("UPDATE scans SET finished_at=?, status='failed', error=? WHERE id=?",
                               (time.time(), str(exc)[:2000], scan_id))
                 out["scan_error"] = str(exc)
 
-        tickers = await kraken_fut.get_tickers(f)
+        try:
+            tickers = await kraken_fut.get_tickers(f)
+        except Exception as exc:  # noqa: BLE001
+            tickers = {}
+            log.warning("tickers unavailable at the end of the tick (%s)", exc)
         val = valuation(tickers, eurusd)
-        with ledger.conn() as c:
-            c.execute("INSERT OR REPLACE INTO equity VALUES (?,?,?,?,?,?,?,?)",
-                      (time.time(), val["equity_eur"], val["cash_eur"], val["cash_usd"], val["unrealized_usd"],
-                       val["margin_used_usd"], val["open_n"], eurusd))
+        if tickers and not val["missing_marks"]:  # never snapshot an equity built on entry prices
+            with ledger.conn() as c:
+                c.execute("INSERT OR REPLACE INTO equity VALUES (?,?,?,?,?,?,?,?)",
+                          (time.time(), val["equity_eur"], val["cash_eur"], val["cash_usd"], val["unrealized_usd"],
+                           val["margin_used_usd"], val["open_n"], eurusd))
         out["valuation"] = val
+        heartbeat(True)
         return out
     finally:
         await f.close()

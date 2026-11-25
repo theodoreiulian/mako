@@ -1,5 +1,8 @@
 import asyncio
 import json
+import math
+import time
+from datetime import datetime, timezone
 
 import numpy as np
 import pytest
@@ -157,3 +160,143 @@ def test_bracket_rejected_when_mark_through_stop(paper_db, monkeypatch):
     ex = asyncio.run(engine.execute_book(None, 1, _scan_result(), Settings(), 1.10))
     assert not ex["opened"] and "reject the bracket" in ex["skipped"][0]["reason"]
     assert json.loads(ledger.rows("SELECT plan FROM skipped")[0]["plan"])["symbol"] == "PF_TESTUSD"
+
+
+# ------------------------------------------------------------------ offline resilience
+
+
+class _Down(Exception):
+    pass
+
+
+async def _down(*_a, **_k):
+    raise _Down("network unreachable")
+
+
+def _open_one(monkeypatch):
+    async def fake_tickers(_f):
+        return {"PF_TESTUSD": {"markPrice": 100.0}}
+
+    async def fake_book(_f, _s):
+        return {"bids": [[99.9, 5.0]], "asks": [[100.1, 5.0]]}
+
+    monkeypatch.setattr(engine.kraken_fut, "get_tickers", fake_tickers)
+    monkeypatch.setattr(market, "order_book", fake_book)
+    asyncio.run(engine.execute_book(None, 1, _scan_result(), Settings(), 1.10))
+    return ledger.open_positions()[0]
+
+
+def _flat_1m(start, n, px=100.0):
+    return bars([[px, px + 0.2, px - 0.2, px]] * n, t0=start)
+
+
+def test_offline_fetch_failures_leave_position_untouched(paper_db, monkeypatch):
+    pos = _open_one(monkeypatch)
+    start = (int(pos["opened_at"] // 60) + 1) * 60
+    # candles down -> nothing moves
+    monkeypatch.setattr(market, "candles_1m", _down)
+    assert asyncio.run(engine.settle_open(None, start + 3 * 3600, 0.0005, 1.10)) == []
+    assert ledger.open_positions()[0]["checked_until"] == pos["checked_until"]
+    # candles up but funding down -> still nothing moves (funding must never be skipped)
+
+    async def fake_1m(_f, _sym, frm, to, kind="mark"):
+        m = _flat_1m(start, 600)
+        keep = (m["t"] >= frm) & (m["t"] < to)
+        return {k: v[keep] for k, v in m.items()}
+
+    monkeypatch.setattr(market, "candles_1m", fake_1m)
+    monkeypatch.setattr(market, "funding", _down)
+    asyncio.run(engine.settle_open(None, start + 3 * 3600, 0.0005, 1.10))
+    p = ledger.open_positions()[0]
+    assert p["checked_until"] == pos["checked_until"] and p["funding_until"] == pos["funding_until"]
+    assert "funding" not in {r["kind"] for r in ledger.rows("SELECT kind FROM cash")}
+
+
+def test_funding_cursor_waits_for_late_rates(paper_db, monkeypatch):
+    pos = _open_one(monkeypatch)
+    with ledger.conn() as c:  # keep the time stop out of the way
+        c.execute("UPDATE positions SET deadline_ts=deadline_ts+86400")
+    h0 = math.ceil(pos["opened_at"] / 3600) * 3600
+    published = [(h0, 0.01)]
+
+    async def fake_funding(_f, _s):
+        return list(published)
+
+    async def fake_1m(_f, _sym, frm, to, kind="mark"):
+        m = _flat_1m(math.ceil(pos["opened_at"] / 60) * 60, 600)
+        keep = (m["t"] >= frm) & (m["t"] < to)
+        return {k: v[keep] for k, v in m.items()}
+
+    monkeypatch.setattr(market, "funding", fake_funding)
+    monkeypatch.setattr(market, "candles_1m", fake_1m)
+    asyncio.run(engine.settle_open(None, h0 + 3600 + 300, 0.0005, 1.10))  # h0+1h rate not out yet
+    assert ledger.open_positions()[0]["funding_until"] == h0
+    published.append((h0 + 3600, 0.02))  # Kraken publishes it late
+    asyncio.run(engine.settle_open(None, h0 + 3600 + 900, 0.0005, 1.10))
+    fund = ledger.rows("SELECT ts, amount FROM cash WHERE kind='funding' ORDER BY ts")
+    assert [r["ts"] for r in fund] == [h0, h0 + 3600]  # both booked, once each
+    assert fund[1]["amount"] == pytest.approx(-1.0 * 0.02)
+
+
+def test_time_stop_not_booked_without_a_price(paper_db, monkeypatch):
+    pos = _open_one(monkeypatch)
+    start = math.ceil(pos["opened_at"] / 60) * 60
+    n = int((pos["deadline_ts"] - start) / 60) + 5
+
+    async def fake_1m(_f, _sym, frm, to, kind="mark"):
+        if kind == "trade":
+            raise _Down("offline")
+        m = _flat_1m(start, n)
+        keep = (m["t"] >= frm) & (m["t"] < to)
+        return {k: v[keep] for k, v in m.items()}
+
+    async def no_funding(_f, _s):
+        return []
+
+    monkeypatch.setattr(market, "candles_1m", fake_1m)
+    monkeypatch.setattr(market, "funding", no_funding)
+    assert asyncio.run(engine.settle_open(None, pos["deadline_ts"] + 3 * 3600, 0.0005, 1.10)) == []
+    assert ledger.open_positions()[0]["checked_until"] == pos["checked_until"]
+
+
+def test_order_book_outage_opens_nothing(paper_db, monkeypatch):
+    async def fake_tickers(_f):
+        return {"PF_TESTUSD": {"markPrice": 100.0}}
+
+    monkeypatch.setattr(engine.kraken_fut, "get_tickers", fake_tickers)
+    monkeypatch.setattr(market, "order_book", _down)
+    with pytest.raises(engine.Offline):
+        asyncio.run(engine.execute_book(None, 1, _scan_result(), Settings(), 1.10))
+    assert not ledger.open_positions() and not ledger.rows("SELECT * FROM skipped")
+
+
+def test_shadow_left_pending_when_offline(paper_db, monkeypatch):
+    _open_one(monkeypatch)
+    with ledger.conn() as c:
+        c.execute("UPDATE shadows SET deadline_ts=?", (time.time() - 7200,))
+    monkeypatch.setattr(market, "candles", _down)
+    assert asyncio.run(engine.resolve_shadows(None, time.time(), 0.0005)) == 0
+    assert ledger.rows("SELECT status FROM shadows")[0]["status"] == "pending"
+
+
+def test_scan_slot_catch_up(paper_db):
+    day = datetime(2026, 11, 25, tzinfo=timezone.utc).timestamp()
+    h = 3600
+    assert not engine.scan_due(day + 15 * h)  # before 16:00, yesterday's slot is > 12h old
+    assert engine.scan_due(day + 16 * h + 60)
+    assert engine.scan_due(day + 24 * h + 3 * h)  # offline over midnight: caught up at 03:00
+    assert not engine.scan_due(day + 24 * h + 5 * h)  # 13h late: skip, next slot is closer
+    with ledger.conn() as c:
+        c.execute("INSERT INTO scans(started_at, status) VALUES (?, 'done')", (day + 16 * h + 120,))
+    assert not engine.scan_due(day + 20 * h)
+    assert engine.scan_due(day + 40 * h)
+
+
+def test_tick_offline_changes_nothing(paper_db, monkeypatch):
+    monkeypatch.setattr(engine.kraken_fut, "get_eurusd", _down)
+    monkeypatch.setattr(engine.kraken_fut, "get_tickers", _down)
+    out = asyncio.run(engine.tick(online_wait=0))
+    assert "offline" in out
+    assert not ledger.rows("SELECT * FROM equity") and not ledger.rows("SELECT * FROM scans")
+    h = ledger.get_meta("health")
+    assert h["failed_since_ok"] == 1 and "offline" in h["last_failure_note"]

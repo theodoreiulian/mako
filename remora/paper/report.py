@@ -71,8 +71,19 @@ def build() -> dict:
         s["features"] = json.loads(s["features"] or "{}")
         s["regime"] = s["features"].get("regime")
 
+    health = ledger.get_meta("health") or {}
+    gaps = [(b["ts"] - a["ts"]) / 3600 for a, b in zip(curve, curve[1:])]
     return {
         "generated_at": time.time(),
+        "health": {
+            **health,
+            "runtime": ledger.get_meta("runtime"),
+            "hours_since_ok_tick": round((time.time() - health["last_ok"]) / 3600, 2) if health.get("last_ok") else None,
+            "longest_gap_h": round(max(gaps), 2) if gaps else None,
+            "scans_late": [{"id": x["id"], "started": _d(x["started_at"])} for x in scans
+                           if x["status"] == "done"
+                           and datetime.fromtimestamp(x["started_at"], timezone.utc).hour != int(cfg["scan_hour_utc"])],
+        },
         "account": {
             "created_at": ledger.get_meta("created_at"),
             "start_capital_eur": start,
@@ -146,8 +157,13 @@ def losers(n: int = 10) -> list[dict]:
 def text() -> str:
     b = build()
     a, t, s = b["account"], b["trades"], b["shadows"]
+    h = b["health"]
     L = [
         f"Paper account (since {_d(a['created_at'])}, last mark {a['last_mark']})",
+        f"  ticks: last ok {_d(h.get('last_ok'))} UTC ({h.get('hours_since_ok_tick')}h ago), "
+        f"{h.get('failed_since_ok', 0)} failed/offline since; last failure {_d(h.get('last_failure'))}"
+        f" {(h.get('last_failure_note') or '')[:80]}; longest snapshot gap {h.get('longest_gap_h')}h; "
+        f"code {((h.get('runtime') or {}).get('rev') or '?')}",
         f"  equity {a['equity_eur']:.2f} EUR from {a['start_capital_eur']:.2f}  ({a['return_pct']:+.2f}%)   max drawdown {a['max_drawdown_pct']:.1f}%",
         f"  cash flows: {a['cash_flows']}",
         f"  scans {b['scans']['n']} ({b['scans']['failed']} failed)   skipped book entries: "
