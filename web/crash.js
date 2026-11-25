@@ -9,6 +9,7 @@ import {
   setPerpPortfolioLookup,
   updatePerpCatalogDatalist,
 } from "/static/crash_perps.js";
+import { initHelpSystem } from "/static/help.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) =>
@@ -55,6 +56,7 @@ const cstate = {
     capitalEur: 200,
     riskProfile: "growth",
     maxPositions: 4,
+    showMarketDetails: false,
   },
 };
 
@@ -239,12 +241,14 @@ function perpCtx() {
 
 function mountSkeleton() {
   $("#crashView").innerHTML = `
-    <section class="crash-macro" id="crashMacro"><p class="muted">Loading live macro telemetry…</p></section>
-    <section class="crash-workbench" id="crashWorkbench"></section>
-    <section class="crash-compare" id="crashCompare" hidden></section>
-    <section class="crash-portfolio" id="crashPortfolio"></section>
-    <section class="board" id="crashBoard"></section>
-    <footer class="foot" id="crashFoot"></footer>
+    <div class="pp-shell">
+      <section class="crash-macro pp-card pp-top-card" id="crashMacro"><div class="pp-toolbar"><span class="muted">Loading live macro telemetry…</span></div></section>
+      <section class="crash-portfolio" id="crashPortfolio"></section>
+      <section class="crash-workbench pp-card pp-wb-card" id="crashWorkbench"></section>
+      <section class="crash-compare pp-card pp-cmp-tray" id="crashCompare" hidden></section>
+      <section class="board pp-card pp-board" id="crashBoard"></section>
+      <footer class="foot" id="crashFoot"></footer>
+    </div>
   `;
   mountPerpBoard(perpCtx());
   renderAllPerps(perpCtx());
@@ -264,6 +268,7 @@ function redrawCharts() {
 export async function initCrash() {
   if (cstate.inited) return;
   cstate.inited = true;
+  initHelpSystem();
   mountSkeleton();
   connectCrashSSE();
   await loadCrashStatus();

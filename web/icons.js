@@ -18,5 +18,5 @@ export function icon(name, cls = "") {
   const body = PATHS[name];
   if (!body) return "";
   const extra = cls ? ` ${cls}` : "";
-  return `<svg class="ico${extra}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+  return `<svg class="ico${extra}" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">${body}</svg>`;
 }
