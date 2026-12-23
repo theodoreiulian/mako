@@ -1,7 +1,7 @@
 [project]
-name = "remora"
+name = "mako"
 version = "0.1.0"
-description = "Kraken perpetuals scanner: full-market research, ranking and position sizing."
+description = "Autonomous trading bot for Kraken Futures perpetuals, with a monitoring dashboard."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -17,14 +17,14 @@ dependencies = [
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
 
 [project.scripts]
-remora = "remora.server:main"
+mako = "mako.server:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["remora"]
+packages = ["mako"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

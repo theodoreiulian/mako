@@ -1,0 +1,24 @@
+[Unit]
+Description=Mako monitoring dashboard (127.0.0.1:8787, no API keys)
+After=network.target
+
+[Service]
+User=mako
+Group=mako
+Environment=MAKO_BOT_DIR=/var/lib/mako/bot MAKO_DATA_DIR=/var/lib/mako/data MAKO_NO_BROWSER=1 MAKO_PORT=8787
+WorkingDirectory=/opt/mako/current
+ExecStart=/opt/mako/current/.venv/bin/python -m mako.server
+Restart=always
+RestartSec=5
+MemoryMax=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+InaccessiblePaths=/etc/mako
+ReadWritePaths=/var/lib/mako
+
+[Install]
+WantedBy=multi-user.target

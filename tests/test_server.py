@@ -5,10 +5,10 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from remora.bot import ledger
-from remora.server import app
+from mako.bot import ledger
+from mako.server import app
 
-H = {"X-Remora": "1"}
+H = {"X-Mako": "1"}
 
 
 @pytest.fixture

@@ -2,8 +2,8 @@ import json
 
 import pytest
 
-from remora.llm import gemini as G
-from remora.net import RateLimited
+from mako.llm import gemini as G
+from mako.net import RateLimited
 
 
 def body(quota_id: str, delay: str = "7s") -> str:

@@ -3,17 +3,17 @@
 set -euo pipefail
 OWNER=teddy
 cd "$(dirname "$0")"
-id remora >/dev/null 2>&1 || useradd --system --home-dir /var/lib/remora --shell /usr/sbin/nologin remora
-install -d -m 755 /opt/remora /opt/remora/bin /opt/remora/releases
-install -d -m 750 -o remora -g remora /var/lib/remora /var/lib/remora/bot /var/lib/remora/data
-chmod 755 /var/lib/remora
-install -d -m 700 /etc/remora
-[ -f /etc/remora/bot.env ] || { echo "REMORA_BOT_MODE=off" > /etc/remora/bot.env; chmod 600 /etc/remora/bot.env; }
-[ -f /etc/remora/kraken.env ] || { : > /etc/remora/kraken.env; chmod 600 /etc/remora/kraken.env; }
+id mako >/dev/null 2>&1 || useradd --system --home-dir /var/lib/mako --shell /usr/sbin/nologin mako
+install -d -m 755 /opt/mako /opt/mako/bin /opt/mako/releases
+install -d -m 750 -o mako -g mako /var/lib/mako /var/lib/mako/bot /var/lib/mako/data
+chmod 755 /var/lib/mako
+install -d -m 700 /etc/mako
+[ -f /etc/mako/bot.env ] || { echo "MAKO_BOT_MODE=off" > /etc/mako/bot.env; chmod 600 /etc/mako/bot.env; }
+[ -f /etc/mako/kraken.env ] || { : > /etc/mako/kraken.env; chmod 600 /etc/mako/kraken.env; }
 [ -x "/home/$OWNER/.local/bin/uv" ] || { echo "install uv for $OWNER first: pipx install uv" >&2; exit 1; }
-install -m 755 deploy-release weekly-review /opt/remora/bin/
-install -m 644 remora-bot.service remora-web.service remora-review.service remora-review.timer /etc/systemd/system/
+install -m 755 deploy-release weekly-review /opt/mako/bin/
+install -m 644 mako-bot.service mako-web.service mako-review.service mako-review.timer /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable --quiet remora-bot remora-web
-systemctl enable --quiet --now remora-review.timer
-echo "installed; mode: $(cat /etc/remora/bot.env)"
+systemctl enable --quiet mako-bot mako-web
+systemctl enable --quiet --now mako-review.timer
+echo "installed; mode: $(cat /etc/mako/bot.env)"

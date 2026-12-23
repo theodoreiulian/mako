@@ -1,4 +1,4 @@
-// Remora dashboard: monitors the trading bot. Vanilla ES module, no build step.
+// Mako dashboard: monitors the trading bot. Vanilla ES module, no build step.
 import { helpBtn, initHelpSystem, registerHelpTerms } from "/static/help.js";
 import { dayBars, equityChart, priceTrack, rBars } from "/static/charts.js";
 import { ago, cls, esc, eur, inTime, pct, px, qty, R, signedEur, title, until, when } from "/static/format.js";
@@ -26,7 +26,7 @@ async function api(path, opts) {
 }
 const control = async (action) => {
   try {
-    await api("/api/control", { method: "POST", headers: { "Content-Type": "application/json", "X-Remora": "1" }, body: JSON.stringify({ action }) });
+    await api("/api/control", { method: "POST", headers: { "Content-Type": "application/json", "X-Mako": "1" }, body: JSON.stringify({ action }) });
   } catch (e) { fail(`Could not send the request: ${e.message}`); }
   await refreshState();
 };
@@ -67,12 +67,12 @@ function renderHeader() {
     halted: `The bot stopped opening trades: ${s?.status_reason}. Open positions keep their stops and exits. Press Resume to continue.`,
     paused: `No new trades: ${s?.status_reason}. Open positions are still managed.`,
     offline: `The bot has not checked the account for ${ago(s?.cycle_age_s || 0, true)}. Stops and targets still rest at Kraken; timed exits will be late.`,
-    never_started: "The bot has not run on this machine yet. Start it with: python -m remora.bot run",
+    never_started: "The bot has not run on this machine yet. Start it with: python -m mako.bot run",
   }[s?.status] || "";
   $("#alert").hidden = !msg;
   $("#alert").className = `alert ${failure || ["offline", "halted"].includes(s?.status) ? "bad" : "warn"}`;
   $("#alert").textContent = msg;
-  document.title = s?.account?.equity_eur ? `${eur(s.account.equity_eur)} · Remora` : "Remora";
+  document.title = s?.account?.equity_eur ? `${eur(s.account.equity_eur)} · Mako` : "Mako";
 }
 
 // ---------- overview ----------

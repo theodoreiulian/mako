@@ -1,4 +1,4 @@
-# Backtest results: one year of replayed Remora scans
+# Backtest results: one year of replayed Mako scans
 
 Revision 3 (weekend reversal) is at the top, then revision 2 (always return positions), then revision 1 (the review and loop).
 
@@ -7,7 +7,7 @@ Account: the default settings (200 EUR, margin 20-140 EUR, leverage 2-10x).
 Split: **train** 2025-11-20 to 2026-07-31 (variants were chosen here), **holdout** 2026-08-01
 to 2026-11-14 (looked at only to check finalists).
 
-Everything here can be reproduced with `python -m remora.backtest` (see the module docstring).
+Everything here can be reproduced with `python -m mako.backtest` (see the module docstring).
 
 ## Bottom line
 
@@ -109,7 +109,7 @@ Requested change: a scan should never come back empty, and should aim for big wi
 What changed:
 - **Picks.** When fewer than `max_positions` plans clear the Trade bar, the best remaining
   ones (tradeable on your platform, liquid, not a stablecoin) become "best pick" calls and
-  fill the suggested book. They are ranked by expected R from `remora/ranker.json`, a
+  fill the suggested book. They are ranked by expected R from `mako/ranker.json`, a
   4-feature model (stop width, liquidity, cross-sectional funding carry, crypto vs tradfi)
   built only on the effects that held in all 9 train months. In practice the carry term
   dominates: it prefers shorting contracts whose longs pay the most funding, and the reverse.

@@ -10,9 +10,9 @@ from urllib.parse import urlencode
 
 import pytest
 
-from remora.net import FetchError
-from remora.sources import kraken_account as ka
-from remora.sources import kraken_trade as kt
+from mako.net import FetchError
+from mako.sources import kraken_account as ka
+from mako.sources import kraken_trade as kt
 
 
 # ---------------- 1. Futures Parameter Encoding & Signing ----------------

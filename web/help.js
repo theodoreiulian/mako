@@ -1,4 +1,4 @@
-// Shared beginner-friendly (?) explainer popover system across Remora pages.
+// Shared beginner-friendly (?) explainer popover system across Mako pages.
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -11,10 +11,10 @@ let hideTimer = null;
 
 function ensurePopover() {
   if (popoverEl && popoverEl.isConnected) return popoverEl;
-  popoverEl = document.getElementById("remoraHelpPopover");
+  popoverEl = document.getElementById("makoHelpPopover");
   if (!popoverEl) {
     popoverEl = document.createElement("div");
-    popoverEl.id = "remoraHelpPopover";
+    popoverEl.id = "makoHelpPopover";
     popoverEl.className = "rm-popover";
     popoverEl.setAttribute("role", "tooltip");
     popoverEl.hidden = true;
@@ -121,7 +121,7 @@ export function initHelpSystem() {
         showHelp(btn, true);
         return;
       }
-      if (!e.target.closest?.("#remoraHelpPopover")) {
+      if (!e.target.closest?.("#makoHelpPopover")) {
         hideHelp(true);
       }
     },

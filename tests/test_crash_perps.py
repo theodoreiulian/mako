@@ -5,13 +5,13 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from remora import model, storage
-from remora.analysis import calibration as cal_mod
-from remora.analysis import edge as edge_mod
-from remora.analysis import positioning, risk, setups, technical
-from remora.config import Settings, update_settings
-from remora.crash import macro, perp_scoring, scoring
-from remora.sources import derivs, kraken
+from mako import model, storage
+from mako.analysis import calibration as cal_mod
+from mako.analysis import edge as edge_mod
+from mako.analysis import positioning, risk, setups, technical
+from mako.config import Settings, update_settings
+from mako.crash import macro, perp_scoring, scoring
+from mako.sources import derivs, kraken
 
 
 def _synth_candles(
@@ -218,7 +218,7 @@ def test_derivs_symbol_normalization():
 
 
 def test_resolve_perp_instrument_btc_xbt_and_aliases():
-    from remora.crash.perp_pipeline import _resolve_perp_instrument
+    from mako.crash.perp_pipeline import _resolve_perp_instrument
 
     def mk(symbol, base, ac="crypto"):
         return kraken.Instrument(

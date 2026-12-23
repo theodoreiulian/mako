@@ -9,8 +9,8 @@ import inspect
 
 import pytest
 
-from remora.sources import kraken as kraken_fut
-from remora.sources import kraken_account as ka
+from mako.sources import kraken as kraken_fut
+from mako.sources import kraken_account as ka
 
 
 # ---------------- 1. Signing & Read-Only Safety ----------------

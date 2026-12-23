@@ -3,9 +3,9 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from remora.analysis import edge as E
-from remora.backtest import brackets, loop, replay
-from remora.config import Settings
+from mako.analysis import edge as E
+from mako.backtest import brackets, loop, replay
+from mako.config import Settings
 
 
 def _mk(bars: list[tuple], t0: float = 0.0, funding: list[tuple] | None = None):
@@ -115,7 +115,7 @@ def test_features_are_side_symmetric():
 
 
 def test_promote_picks_prefers_positive_expectancy_and_never_returns_empty():
-    from remora import model
+    from mako import model
 
     def fake(sym, er, tier="no_edge"):
         plan = {"side": "long", "expected_r": er, "ev_eur": er, "risk_pct_of_capital": 1.0, "flags": []}
@@ -140,7 +140,7 @@ def test_promote_picks_prefers_positive_expectancy_and_never_returns_empty():
 def test_weekend_window_and_signal():
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    from remora.analysis import weekend as W
+    from mako.analysis import weekend as W
 
     NY = ZoneInfo("America/New_York")
     sun = datetime(2026, 11, 15, 14, 0, tzinfo=NY).timestamp()  # Sunday 14:00 New York

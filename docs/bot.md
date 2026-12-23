@@ -2,7 +2,7 @@
 
 ## What it does
 
-Every 20 seconds the engine (`remora/bot/engine.py`):
+Every 20 seconds the engine (`mako/bot/engine.py`):
 
 1. reads equity, positions and resting orders from Kraken, plus Kraken's own account log;
 2. makes its ledger match Kraken. A position it did not open is adopted and managed; one that disappeared is booked
@@ -38,7 +38,7 @@ scan does not open single stocks; funds (SPY, QQQ…), index, commodity and cryp
 
 ## Limits
 
-`remora/bot/strategy.json` holds the rules; `remora/bot/guardrails.py` holds bounds nothing can exceed, the review included.
+`mako/bot/strategy.json` holds the rules; `mako/bot/guardrails.py` holds bounds nothing can exceed, the review included.
 
 | | Now | A review may go as far as |
 |---|---|---|
@@ -59,7 +59,7 @@ Saturday 09:00 UTC, `deploy/weekly-review`:
 
 1. exports the ledger to plain files (no news text, which strangers write);
 2. runs Claude Code with `deploy/review_prompt.md`, as an ordinary user in a sandbox: no sudo, no API keys, no ledger;
-3. runs the gate (`remora/bot/gate.py`) from the version that is live, not the edited one. Only scanner, policy, strategy, test
+3. runs the gate (`mako/bot/gate.py`) from the version that is live, not the edited one. Only scanner, policy, strategy, test
    and report files may change; values must be inside the hard limits; the full test suite and a real scan must pass;
 4. commits, deploys, and checks that the bot completes a cycle on the new code. If not, it restores the previous version.
 
@@ -72,23 +72,23 @@ rarely to learn from alone.
 ```
 ssh -N -L 8787:127.0.0.1:8787 teddy@72.62.233.162        # dashboard: http://127.0.0.1:8787
 ssh teddy@72.62.233.162
-  journalctl -u remora-bot -f                            # engine log
-  systemctl status remora-bot remora-web remora-review.timer
-  sudo systemctl start remora-review                     # run the review now
-  sudo systemctl stop remora-bot                         # stop entirely (stops still rest at Kraken)
+  journalctl -u mako-bot -f                            # engine log
+  systemctl status mako-bot mako-web mako-review.timer
+  sudo systemctl start mako-review                     # run the review now
+  sudo systemctl stop mako-bot                         # stop entirely (stops still rest at Kraken)
 ```
 
 **Pause** stops new trades and keeps managing open ones. **Close all** sells everything at market and pauses. The dashboard has
 no login and listens on the server's loopback only, so SSH is its lock.
 
-Files on the server: `/opt/remora/repo` (branch `live`), `/opt/remora/releases/<commit>` and the `current` link,
-`/etc/remora/kraken.env` (API key, root only), `/etc/remora/bot.env` (`REMORA_BOT_MODE=live`; without it the bot refuses to start),
-`/var/lib/remora/bot` (ledger).
+Files on the server: `/opt/mako/repo` (branch `live`), `/opt/mako/releases/<commit>` and the `current` link,
+`/etc/mako/kraken.env` (API key, root only), `/etc/mako/bot.env` (`MAKO_BOT_MODE=live`; without it the bot refuses to start),
+`/var/lib/mako/bot` (ledger).
 
 ## Shipping your own changes
 
 ```
-git fetch teddy@72.62.233.162:/opt/remora/repo live && git merge FETCH_HEAD   # bring in the reviews
+git fetch teddy@72.62.233.162:/opt/mako/repo live && git merge FETCH_HEAD   # bring in the reviews
 ./deploy/push.sh                                                              # tests are on you; rolls back if unhealthy
 ```
 

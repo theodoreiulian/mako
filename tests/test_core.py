@@ -3,10 +3,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from remora.analysis import indicators as ind
-from remora.analysis import risk, setups
-from remora.config import Settings
-from remora.sources import kraken, news
+from mako.analysis import indicators as ind
+from mako.analysis import risk, setups
+from mako.config import Settings
+from mako.sources import kraken, news
 
 
 def inst(**kw):

@@ -1,12 +1,12 @@
 #!/bin/bash
-# Put a commit of /opt/remora/repo live, check the bot really runs on it, roll back if not.
+# Put a commit of /opt/mako/repo live, check the bot really runs on it, roll back if not.
 # Usage: deploy-release <commit>      (root)
 set -euo pipefail
-REPO=/opt/remora/repo OWNER=teddy
+REPO=/opt/mako/repo OWNER=teddy
 as_owner() { runuser -u "$OWNER" -- "$@"; }
 SHA=$(as_owner git -C "$REPO" rev-parse --verify "$1^{commit}")
-REL=/opt/remora/releases/$SHA
-PREV=$(readlink -e /opt/remora/current || true)  # empty on the first deploy
+REL=/opt/mako/releases/$SHA
+PREV=$(readlink -e /opt/mako/current || true)  # empty on the first deploy
 
 if [ ! -e "$REL/.ready" ]; then
   rm -rf "$REL"
@@ -19,17 +19,17 @@ if [ ! -e "$REL/.ready" ]; then
 fi
 
 switch() {
-  ln -sfn "$1" /opt/remora/current.new && mv -T /opt/remora/current.new /opt/remora/current
-  systemctl restart remora-bot remora-web
+  ln -sfn "$1" /opt/mako/current.new && mv -T /opt/mako/current.new /opt/mako/current
+  systemctl restart mako-bot mako-web
 }
 cd "$REL"  # python -m would otherwise prefer the package in the caller's directory
 START=$(date +%s)
 switch "$REL"
-if runuser -u remora -- env REMORA_BOT_DIR=/var/lib/remora/bot REMORA_DATA_DIR=/var/lib/remora/data \
-     "$REL/.venv/bin/python" -m remora.bot health --rev "$SHA" --since "$START" --wait 240; then
+if runuser -u mako -- env MAKO_BOT_DIR=/var/lib/mako/bot MAKO_DATA_DIR=/var/lib/mako/data \
+     "$REL/.venv/bin/python" -m mako.bot health --rev "$SHA" --since "$START" --wait 240; then
   echo "live: $SHA"
   # keep the five newest releases
-  ls -1dt /opt/remora/releases/*/ | tail -n +6 | while read -r d; do [ "$(readlink -f "$d")" = "$REL" ] || rm -rf "$d"; done
+  ls -1dt /opt/mako/releases/*/ | tail -n +6 | while read -r d; do [ "$(readlink -f "$d")" = "$REL" ] || rm -rf "$d"; done
 else
   echo "unhealthy: $SHA" >&2
   if [ -n "$PREV" ] && [ -d "$PREV" ] && [ "$PREV" != "$REL" ]; then switch "$PREV"; echo "rolled back to $(cat "$PREV/REVISION")" >&2; fi

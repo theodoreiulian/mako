@@ -1,0 +1,28 @@
+[Unit]
+Description=Mako trading bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=mako
+Group=mako
+# bot.env: MAKO_BOT_MODE=live arms the bot. kraken.env: the Kraken Futures API key (root-only file).
+EnvironmentFile=/etc/mako/bot.env
+EnvironmentFile=/etc/mako/kraken.env
+Environment=MAKO_BOT_DIR=/var/lib/mako/bot MAKO_DATA_DIR=/var/lib/mako/data PYTHONUNBUFFERED=1
+WorkingDirectory=/opt/mako/current
+ExecStart=/opt/mako/current/.venv/bin/python -m mako.bot run
+Restart=always
+RestartSec=10
+MemoryMax=3G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/mako
+
+[Install]
+WantedBy=multi-user.target

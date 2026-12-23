@@ -1,4 +1,4 @@
-# Remora
+# Mako
 
 An autonomous trading bot for Kraken Futures perpetuals, with a monitoring dashboard. It runs 24/7 on a
 private server and manages the whole futures account: it opens, protects, holds and closes positions itself.
@@ -16,6 +16,9 @@ How it works, how to operate it and how to deploy it: **[docs/bot.md](docs/bot.m
 ssh -N -L 8787:127.0.0.1:8787 teddy@72.62.233.162     # then open http://127.0.0.1:8787
 ```
 
+Mako started as a branch of Remora, a separate market research tool, and keeps its own copy of the scanner.
+The research in `docs/` and the history before December 23, 2026 come from there.
+
 ## Honest limits
 
 - No strong edge has been proven. The one-year replay found no robust weekday signal. A 27-day simulated test
@@ -27,17 +30,17 @@ ssh -N -L 8787:127.0.0.1:8787 teddy@72.62.233.162     # then open http://127.0.0
 
 ## Backtest
 
-`remora/backtest/` replays the model over the past year using only the data that existed at
+`mako/backtest/` replays the model over the past year using only the data that existed at
 each moment, and scores every plan against what the market actually did. It is also where the
 former weekday scanner (crypto picks, AI analysis, news) was evaluated and dropped: no tested
 weekday signal held up out of sample. See `docs/backtest-results.md` and
 `docs/model-review.md`.
 
 ```
-uv run python -m remora.backtest sync                 # Kraken candles (15m/1h/4h/1d) + funding
-uv run python -m remora.backtest news                 # archive of every news / social source (slow: hours)
-uv run python -m remora.backtest run --label v2 --calibrated
-uv run python -m remora.backtest events               # per-source news event study
+uv run python -m mako.backtest sync                 # Kraken candles (15m/1h/4h/1d) + funding
+uv run python -m mako.backtest news                 # archive of every news / social source (slow: hours)
+uv run python -m mako.backtest run --label v2 --calibrated
+uv run python -m mako.backtest events               # per-source news event study
 ```
 
 ## Development
@@ -47,6 +50,6 @@ uv sync --extra dev
 uv run pytest
 ```
 
-Layout: `remora/bot/` (engine, broker, policy, guardrails, review gate), `remora/crash/` (the weekly scan),
-`remora/weekend_scan.py` and `remora/analysis/weekend.py` (the Sunday rule), `remora/analysis/risk.py` (sizing),
-`remora/server.py` and `web/` (dashboard, no build step), `deploy/` (server), `remora/backtest/` plus `remora/model.py`, `remora/llm/` and `remora/sources/` (offline research).
+Layout: `mako/bot/` (engine, broker, policy, guardrails, review gate), `mako/crash/` (the weekly scan),
+`mako/weekend_scan.py` and `mako/analysis/weekend.py` (the Sunday rule), `mako/analysis/risk.py` (sizing),
+`mako/server.py` and `web/` (dashboard, no build step), `deploy/` (server), `mako/backtest/` plus `mako/model.py`, `mako/llm/` and `mako/sources/` (offline research).

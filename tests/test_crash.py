@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from remora import storage
-from remora.config import Settings, update_settings
-from remora.crash import macro, scoring, universe
+from mako import storage
+from mako.config import Settings, update_settings
+from mako.crash import macro, scoring, universe
 
 
 def _synth_ohlc(n: int = 240, crash_last_5: float = -0.14, seed: int = 7) -> dict[str, np.ndarray]:

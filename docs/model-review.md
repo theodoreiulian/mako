@@ -1,6 +1,6 @@
-# Remora model review: first pass
+# Mako model review: first pass
 
-Scope: how Remora picks tickers, sets stops and targets, and sizes margin and leverage.
+Scope: how Mako picks tickers, sets stops and targets, and sizes margin and leverage.
 Goal (the prime directive): maximise compounded return.
 
 Status markers: **[fixed]** changed in this branch and validated in the replay;
@@ -123,10 +123,10 @@ replay shows FT flow carries signal, full text is the next step.
 
 ## The replay (backtest) system
 
-`remora/backtest/` replays the model over the past year. See `docs/backtest-results.md` for
+`mako/backtest/` replays the model over the past year. See `docs/backtest-results.md` for
 the loop's iterations and numbers, and the module docstrings for the mechanics.
 
-    uv run python -m remora.backtest sync      # Kraken candles (15m/1h/4h/1d) + funding, all contracts
-    uv run python -m remora.backtest news      # news + social archive, every source
-    uv run python -m remora.backtest run --label base
-    uv run python -m remora.backtest report base
+    uv run python -m mako.backtest sync      # Kraken candles (15m/1h/4h/1d) + funding, all contracts
+    uv run python -m mako.backtest news      # news + social archive, every source
+    uv run python -m mako.backtest run --label base
+    uv run python -m mako.backtest report base
