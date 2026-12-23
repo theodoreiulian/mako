@@ -36,7 +36,7 @@ sandboxed() { # run a command as the owner: no sudo, no keys, no ledger, no ssh 
     -p "ReadWritePaths=$REPO /home/$OWNER" \
     -p "InaccessiblePaths=/etc/remora /var/lib/remora -/home/$OWNER/.ssh -/home/$OWNER/.config/gh" \
     -p "ReadOnlyPaths=$REPO/.git -/home/$OWNER/.bashrc -/home/$OWNER/.bash_aliases -/home/$OWNER/.profile -/home/$OWNER/.local/bin -/home/$OWNER/.config" \
-    -E HOME="/home/$OWNER" -E PATH="$REPO/.venv/bin:/home/$OWNER/.local/bin:/usr/bin:/bin" -E UV_FROZEN=1 -E GIT_OPTIONAL_LOCKS=0 "${@:2}"
+    -E HOME="/home/$OWNER" -E PATH="$REPO/.venv/bin:/home/$OWNER/.local/bin:/usr/bin:/bin" -E UV_FROZEN=1 -E GIT_OPTIONAL_LOCKS=0 /usr/bin/env "${@:2}"
 }
 claude_run() {
   sandboxed 5400 claude -p "$1" "${@:2}" --model opus --permission-mode acceptEdits --max-turns 200 --strict-mcp-config --setting-sources project \
