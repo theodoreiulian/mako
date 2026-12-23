@@ -135,6 +135,7 @@ def _public_perp_record(b: dict, include_full_chart: bool = False) -> dict:
         "rank": b.get("rank"),
         "tier": b.get("tier", "no_edge"),
         "tier_reason": b.get("tier_reason", ""),
+        "risk_blockers": b.get("risk_blockers") or [],
         "recommended_side": b.get("recommended_side", "none"),
         "best_side": b.get("best_side", "none"),
         "archetype": b.get("archetype", ""),

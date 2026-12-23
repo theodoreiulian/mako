@@ -330,6 +330,23 @@ class Engine:
             return ctl.get("reason") or "paused"
         return (ledger.get_meta("halt") or {}).get("reason")
 
+    # ------------------------------------------------------------ margin floor
+
+    def margin_gap_usd(self, st: State) -> float:
+        return self.s["deploy"]["target_margin_pct"] * st.equity_usd - st.margin_used_usd
+
+    def under_target(self) -> bool:
+        """Worth another entry: the target is missed by more than rounding (3% of equity)."""
+        return self.st is not None and self.margin_gap_usd(self.st) > 0.03 * self.st.equity_usd
+
+    def under_floor(self, st: State) -> bool:
+        return st.margin_used_usd < self.s["deploy"]["min_margin_pct"] * st.equity_usd
+
+    def cooling(self) -> set[str]:
+        since = time.time() - self.s["deploy"]["stopped_cooldown_h"] * 3600
+        return {r["symbol"] for r in ledger.rows(
+            "SELECT DISTINCT symbol FROM trades WHERE status='closed' AND exit_reason IN ('stop','liquidation') AND closed_at>?", (since,))}
+
     def open_risk_usd(self, st: State) -> float:
         total = 0.0
         for t in self.trades():
@@ -339,8 +356,10 @@ class Engine:
                 total += max(0.0, (mark - t["stop_px"]) * (1 if t["side"] == "long" else -1)) * p["size"]
         return total
 
-    async def open_trade(self, d: dict, source: str, scan: dict, regime: str | None) -> tuple[int | None, str]:
-        """Execute one policy pick. Returns (trade id or None, reason)."""
+    async def open_trade(self, d: dict, source: str, scan: dict, regime: str | None,
+                         fill_slots: int = 0) -> tuple[int | None, str]:
+        """Execute one policy pick. fill_slots > 0: size it to bring the account up to its margin target,
+        shared with that many entries in total. Returns (trade id or None, reason)."""
         row, plan, side, sym = d["row"], d["plan"], d["side"], d["symbol"]
         st = await self._sync()
         if sym in st.positions:
@@ -356,10 +375,12 @@ class Engine:
         target = float(plan["target"]) if source == "weekly" else None  # Sunday trades have no take-profit
         lev = min(float(plan["leverage"]), inst.max_leverage, self.s["risk"]["leverage_max"])
         ex = self.s["execution"]
-        qty, why = guardrails.size_entry(
+        gap = self.margin_gap_usd(st)
+        share = min(gap / fill_slots, self.s["deploy"]["max_trade_margin_pct"] * st.equity_usd) if fill_slots and gap > 0 else None
+        qty, lev, why = guardrails.size_entry(
             side=side, plan={**plan, "leverage": lev, "target": target}, best_px=best, equity_usd=st.equity_usd,
             margin_used_usd=st.margin_used_usd, open_risk_usd=self.open_risk_usd(st), risk=self.s["risk"], execution=ex,
-            spread_frac=(ask - bid) / mid, min_qty=inst.min_qty)
+            spread_frac=(ask - bid) / mid, min_qty=inst.min_qty, fill_margin_usd=share, risk_slots=fill_slots or 1)
         if not qty:
             return None, why
         try:
@@ -415,20 +436,25 @@ class Engine:
         done: dict[str, tuple[int | None, dict]] = {}
         while not block:
             failed = {s for s, (tid, _) in done.items() if tid is None}
-            d = next((x for x in pick(self.trades(), failed) if x["action"] == "open" and x["symbol"] not in done), None)
+            picks = pick(self.trades(), failed)
+            d = next((x for x in picks if x["action"] == "open" and x["symbol"] not in done), None)
             if not d:
                 break
             tid = None
             try:
-                tid, d["reason"] = await self.open_trade(d, source, scan, regime)
+                slots = sum(1 for x in picks if x["action"] == "open" and x["symbol"] not in done) if source == "weekly" and self.under_target() else 0
+                tid, d["reason"] = await self.open_trade(d, source, scan, regime, slots)
             except Exception as exc:  # noqa: BLE001 - one bad contract must not cost the others
                 log.exception("entry failed for %s", d["symbol"])
                 d["reason"] = f"error: {exc}"
             if tid is None:
                 d["action"] = "skip"
             done[d["symbol"]] = (tid, d)
-        for d in pick(self.trades(), set()):
-            tid, d = done.get(d["symbol"], (None, d))
+        rest = {d["symbol"]: d for d in pick(self.trades(), set())}
+        for sym in [*done, *(s for s in rest if s not in done)]:
+            tid, d = done.get(sym, (None, rest.get(sym)))
+            if tid is None and sym not in done and (d["row"].get("tier") == "watch"):
+                continue  # watch-list ideas that were not needed are already listed with the scan
             if block and d["action"] == "open":
                 d["action"], d["reason"] = "skip", block
             self._decide(scan["id"], d, tid)
@@ -501,12 +527,14 @@ class Engine:
         block = self.entries_blocked()
         if not w["enabled"]:
             block = "weekly trading is switched off"
-        elif not policy.can_enter_weekly(sc["t0"], w["entry_weekdays"]):
-            block = "no new weekly trades today (weekend)"
+        elif not policy.can_enter_weekly(sc["t0"], w["entry_weekdays"]) and not self.under_floor(st):
+            block = "margin is deployed and new trades wait for a weekday"
         feed = bool(summary.get("equity_feed_ok"))
-        traded = await self.execute(lambda held, ex: policy.pick_weekly(results, held, w, equity_feed_ok=feed, exclude=ex),
+        traded = await self.execute(lambda held, ex: policy.pick_weekly(results, held, w, equity_feed_ok=feed, exclude=ex,
+                                                                           fill=self.under_target(), cooling=self.cooling()),
                                     "weekly", sc, regime, block)
-        self._shadows(sc["id"], results, traded, regime)
+        if sc["slot"].startswith("weekly:"):  # extra scans would count the same signals many times over
+            self._shadows(sc["id"], results, traded, regime)
         slim = [{k: v for k, v in r.items() if k not in ("chart_1d", "equity_financials", "deep_web")} for r in results
                 if r.get("tier") != "no_edge"]
         summary.pop("portfolio", None)
@@ -514,6 +542,10 @@ class Engine:
         c = summary.get("counts") or {}
         ledger.event("scan", f"Weekly scan done: {c.get('strong_trade', 0)} strong and {c.get('tactical_trade', 0)} tactical signals, {len(traded)} opened"
                      + (f" ({block})" if block else ""))
+        st = await self._sync()
+        if self.under_floor(st) and not block:
+            ledger.event("under_floor", f"Margin is at {st.margin_used_usd / st.equity_usd:.0%}, under the {self.s['deploy']['min_margin_pct']:.0%} floor: "
+                         "nothing else passed the safety checks. Trying again within the hour.", "warn")
         await self.start_shadows()
 
     async def apply_sunday(self, sc: dict, res: dict) -> None:
@@ -578,6 +610,24 @@ class Engine:
         busy = any(t["source"] == "sunday" and t["deadline_ts"] <= now for t in self.trades())
         if due and not busy and self._slot_open(due[0]):
             await self.start_scan("weekly", due[0], st)
+            return
+        if self.should_fill(st, now):
+            await self.start_scan("weekly", f"fill:{int(now)}", st)
+
+    def should_fill(self, st: State, now: float) -> bool:
+        """Under the margin floor: scan now, unless blocked, about to scan anyway, or the last scan already
+        came up short (then wait rescan_min). A position closing after that scan ends the wait."""
+        if not self.s["weekly"]["enabled"] or not self.under_floor(st) or self.entries_blocked():
+            return False
+        if any(t["status"] in ("opening", "closing") or t["missing_since"] for t in self.trades()):
+            return False
+        if policy.next_weekly_slot(now, self.s["weekly"]["scan_hours_utc"]) - now < 600:
+            return False
+        last = (ledger.rows("SELECT MAX(COALESCE(finished_at, started_at)) t FROM scans WHERE kind='weekly'")[0]["t"]) or 0
+        if now - last < 300:
+            return False
+        closed = (ledger.rows("SELECT MAX(closed_at) t FROM trades WHERE status='closed'")[0]["t"]) or 0
+        return closed > last or now - last >= self.s["deploy"]["rescan_min"] * 60
 
     # ------------------------------------------------------------ breakers + snapshots
 

@@ -17,18 +17,22 @@ STRATEGY_PATH = Path(__file__).with_name("strategy.json")
 # (low, high) for every numeric knob.
 BOUNDS: dict[str, dict[str, tuple[float, float]]] = {
     "weekly": {
-        "max_positions": (0, 8), "min_score": (0, 100), "hold_scale": (0.25, 2.0), "max_extensions": (0, 4),
+        "max_positions": (4, 8), "min_score": (0, 100), "hold_scale": (0.25, 2.0), "max_extensions": (0, 4),
         "max_group_side": (1, 4), "max_correlation": (0.3, 0.95),
     },
     "sunday": {"entry_offset_min": (0, 90), "max_positions": (0, 8)},
+    # The owner's rule (2026-12-23): at least 80% of equity is always deployed as margin. The bounds
+    # below keep the weekly review from undoing it, directly or by starving it of slots or risk.
+    "deploy": {"min_margin_pct": (0.8, 0.85), "target_margin_pct": (0.83, 0.9), "max_trade_margin_pct": (0.2, 0.5),
+               "rescan_min": (15, 240), "stopped_cooldown_h": (0, 72)},
     "execution": {"max_spread_pct": (0.05, 1.0), "max_slippage_pct": (0.05, 1.0), "max_entry_drift_r": (0.05, 0.5)},
     "risk": {
         "margin_min_eur": (1, 500), "margin_max_eur": (1, 100_000), "leverage_min": (1, 5), "leverage_max": (1, 10),
-        "max_margin_pct": (0.1, 0.9), "max_open_risk_pct": (0.02, 0.30), "max_trade_risk_pct": (0.005, 0.05),
+        "max_margin_pct": (0.88, 0.9), "max_open_risk_pct": (0.15, 0.30), "max_trade_risk_pct": (0.02, 0.05),
         "daily_loss_halt_pct": (0.02, 0.12), "drawdown_halt_pct": (0.05, 0.30),
     },
 }
-INT_KEYS = {"max_positions", "max_extensions", "max_group_side", "entry_offset_min"}
+INT_KEYS = {"rescan_min", "max_positions", "max_extensions", "max_group_side", "entry_offset_min"}
 TIERS = ("strong_trade", "tactical_trade")
 
 
@@ -68,15 +72,17 @@ def clamp(raw: dict) -> dict:
         r["risk_profile"] = "growth"
     r["margin_max_eur"] = max(r["margin_min_eur"], r["margin_max_eur"])
     r["leverage_max"] = max(r["leverage_min"], r["leverage_max"])
+    out["deploy"]["target_margin_pct"] = min(r["max_margin_pct"], max(out["deploy"]["target_margin_pct"], out["deploy"]["min_margin_pct"]))
     return out
 
 
 DEFAULTS = json.dumps({
     "weekly": {"enabled": True, "scan_hours_utc": [16], "entry_weekdays": [0, 1, 2, 3, 4], "tiers": ["strong_trade"],
-               "sides": ["long", "short"], "max_positions": 4, "min_score": 0, "hold_scale": 1.0,
+               "sides": ["long", "short"], "max_positions": 5, "min_score": 0, "hold_scale": 1.0,
                "extend_on_reconfirm": True, "max_extensions": 2, "exit_on_flip": True, "max_group_side": 2,
                "max_correlation": 0.65},
     "sunday": {"enabled": True, "entry_offset_min": 10, "max_positions": 4},
+    "deploy": {"min_margin_pct": 0.8, "target_margin_pct": 0.85, "max_trade_margin_pct": 0.35, "rescan_min": 60, "stopped_cooldown_h": 24},
     "execution": {"max_spread_pct": 0.5, "max_slippage_pct": 0.4, "max_entry_drift_r": 0.25},
     "risk": {"risk_profile": "growth", "margin_min_eur": 20, "margin_max_eur": 140, "leverage_min": 2,
              "leverage_max": 10, "max_margin_pct": 0.9, "max_open_risk_pct": 0.2, "max_trade_risk_pct": 0.05,
@@ -120,26 +126,38 @@ def scan_settings(strategy: dict, equity_eur: float, max_positions: int | None =
 # ------------------------------------------------------------------ sizing against the live account
 
 def size_entry(*, side: str, plan: dict, best_px: float, equity_usd: float, margin_used_usd: float, open_risk_usd: float,
-               risk: dict, execution: dict, spread_frac: float, min_qty: float) -> tuple[float, str]:
-    """(quantity, "") for an entry at the live price, or (0, reason). Scales the plan down to fit the
-    per-trade risk, combined risk and margin caps; never scales it up."""
+               risk: dict, execution: dict, spread_frac: float, min_qty: float, fill_margin_usd: float | None = None,
+               risk_slots: int = 1) -> tuple[float, float, str]:
+    """(quantity, leverage, "") for an entry at the live price, or (0, 0, reason).
+
+    Normally the plan is scaled down to fit the per-trade risk, combined risk and margin caps, never up.
+    With fill_margin_usd (the account is under its margin floor) the position is sized to use that much
+    margin instead. The risk caps still win: a wide stop gets lower leverage, down to 1x, so the margin is
+    deployed without risking more. risk_slots shares what is left of the combined risk between the
+    entries still to come."""
     stop, sgn = float(plan["stop"]), (1 if side == "long" else -1)
     entry, lev = float(plan["entry"]), float(plan["leverage"])
     planned_stop = abs(entry - stop)
     if planned_stop <= 0 or best_px <= 0 or equity_usd <= 0 or lev <= 0:
-        return 0.0, "invalid plan"
+        return 0.0, 0.0, "invalid plan"
     if spread_frac * 100 > execution["max_spread_pct"]:
-        return 0.0, f"spread {spread_frac * 100:.2f}% is too wide"
+        return 0.0, 0.0, f"spread {spread_frac * 100:.2f}% is too wide"
     drift = sgn * (best_px - entry) / planned_stop
     if abs(drift) > execution["max_entry_drift_r"]:
-        return 0.0, f"price moved {drift:+.2f}R since the scan"
+        return 0.0, 0.0, f"price moved {drift:+.2f}R since the scan"
     stop_dist = sgn * (best_px - stop)
     target = plan.get("target")
     if stop_dist <= 0 or (target and sgn * (float(target) - best_px) <= 0):
-        return 0.0, "price is already through the stop or target"
+        return 0.0, 0.0, "price is already through the stop or target"
     # Loss per unit if stopped out: distance, both taker fees, the spread and some stop slippage.
     unit_risk = stop_dist + best_px * (2 * 0.0005 + spread_frac + 0.0005)
     qty = float(plan["qty"])
+    if fill_margin_usd:
+        lev = min(lev, risk["leverage_min"])
+        qty = fill_margin_usd * lev / best_px
+        room = min(risk["max_trade_risk_pct"] * equity_usd, (risk["max_open_risk_pct"] * equity_usd - open_risk_usd) / max(1, risk_slots))
+        qty = min(qty, max(0.0, room) / unit_risk)
+        lev = min(lev, max(1.0, round(qty * best_px / fill_margin_usd, 2)))
     caps = {
         "per-trade risk cap": risk["max_trade_risk_pct"] * equity_usd / unit_risk,
         "combined risk cap": (risk["max_open_risk_pct"] * equity_usd - open_risk_usd) / unit_risk,
@@ -147,13 +165,13 @@ def size_entry(*, side: str, plan: dict, best_px: float, equity_usd: float, marg
     }
     name, cap = min(caps.items(), key=lambda kv: kv[1])
     if cap < 0.5 * qty:  # a position under half its planned size is mostly fees: leave it
-        return 0.0, f"{name} reached"
+        return 0.0, 0.0, f"{name} reached"
     qty = min(qty, cap)
     if min_qty > 0:
         qty = round(np.floor(qty / min_qty + 1e-9) * min_qty, 10)
     if qty <= 0:
-        return 0.0, "below the minimum order size"
-    return float(qty), ""
+        return 0.0, 0.0, "below the minimum order size"
+    return float(qty), lev, ""
 
 
 def halt_reason(adj_eur: float, peak_adj_eur: float, day_ago_adj_eur: float | None, risk: dict) -> tuple[str, str] | None:

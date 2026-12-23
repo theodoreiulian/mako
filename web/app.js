@@ -10,7 +10,7 @@ const S = { view: "overview", state: null, equity: null, range: "7d", trades: nu
 
 registerHelpTerms({
   equity: { title: "Equity", body: "Everything in your Kraken Futures account, including the unrealized result of open positions. Results below it ignore deposits and withdrawals." },
-  risk: { title: "Risk in use", body: "Margin is the cash locked behind open positions. Open risk is what the account would lose from here if every stop-loss were hit at once.", tip: "The bot opens nothing that would push either bar past its limit." },
+  risk: { title: "Risk in use", body: "Margin is the cash locked behind open positions; the bot keeps at least the marked minimum in use. Open risk is what the account would lose from here if every stop-loss were hit at once.", tip: "The bot opens nothing that would push either bar past its limit." },
   drawdown: { title: "Drawdown", body: "How far the account is below its highest point, not counting withdrawals. At the limit the bot stops opening trades until you press Resume." },
   r: { title: "R-multiple", body: "Result divided by the amount risked at the stop. +2R made twice the risk; −1R is a full stop-loss." },
   track: { title: "Price track", body: "From the stop-loss (left) to the target (right). The tick is your entry, the dot is the current price. Sunday trades have no target; they close at a fixed time." },
@@ -76,16 +76,16 @@ function renderHeader() {
 }
 
 // ---------- overview ----------
-function meter(label, used, limit, base) {
+function meter(label, used, limit, base, floor = 0) {
   const f = base ? used / base : 0, over = f > limit * 1.001;
   return `<div class="meter"><div class="m-top"><span>${label}</span><b>${eur(used)}</b><span class="muted">${pct(f)} of ${pct(limit)} max</span></div>
-    <div class="m-track" role="img" aria-label="${label}: ${pct(f)}, limit ${pct(limit)}"><i class="${over ? "over" : ""}" style="width:${Math.min(100, (f / limit) * 100)}%"></i></div></div>`;
+    <div class="m-track" role="img" aria-label="${label}: ${pct(f)}, limit ${pct(limit)}"><i class="${over ? "over" : ""}" style="width:${Math.min(100, (f / limit) * 100)}%"></i>${floor ? `<b class="floor" style="left:${(floor / limit) * 100}%"></b>` : ""}</div>${floor ? `<small class="${f < floor ? "warn-t" : "muted"}">${f < floor ? `Under the ${pct(floor)} minimum: looking for trades` : `Above the ${pct(floor)} minimum`}</small>` : ""}</div>`;
 }
 
 function scheduleCard(s) {
   const c = s.schedule, sun = c.sunday, rows = [];
   rows.push([c.weekly_scan, s.scan?.kind === "weekly" ? "Weekly scan running now" : "Weekly scan",
-    c.entry_weekdays.includes(new Date(c.weekly_scan * 1000).getUTCDay() === 0 ? 6 : new Date(c.weekly_scan * 1000).getUTCDay() - 1) ? "may open trades" : "manages open trades only"]);
+    c.entry_weekdays.includes(new Date(c.weekly_scan * 1000).getUTCDay() === 0 ? 6 : new Date(c.weekly_scan * 1000).getUTCDay() - 1) ? "may open trades" : "opens trades only below the margin minimum"]);
   rows.push([c.sunday_entry > s.now ? c.sunday_entry : sun.exit, c.sunday_entry > s.now ? "Sunday trades open" : "Sunday trades close", sun.skipped_holidays && c.sunday_entry > s.now ? `${sun.skipped_holidays} US holiday weekend${sun.skipped_holidays > 1 ? "s" : ""} skipped` : ""]);
   rows.push([c.review, "Weekly review", "Claude Code"]);
   rows.sort((a, b) => a[0] - b[0]);
@@ -117,9 +117,9 @@ function renderOverview() {
   put(P("equity"), `<div class="k">Account equity${helpBtn("equity")}</div><div class="big">${eur(a.equity_eur)}</div>
     <dl class="mini"><div><dt>24 hours</dt><dd class="${cls(s.day_eur)}">${signedEur(s.day_eur)}</dd></div><div><dt>Since start</dt><dd class="${cls(s.result_eur)}">${signedEur(s.result_eur)}${s.start_equity_eur && s.result_eur != null ? ` <span class="muted">${pct(s.result_eur / s.start_equity_eur, 1, true)}</span>` : ""}</dd></div><div><dt>Drawdown${helpBtn("drawdown")}</dt><dd>${pct(s.drawdown, 1)} <span class="muted">of ${pct(s.limits.drawdown_halt_pct)} max</span></dd></div></dl>`);
   if (put(P("week"), `<div class="k">Last 7 days</div><div class="big ${cls(s.week_eur)}">${signedEur(s.week_eur)}</div><div id="dayBars"></div>`)) drawDays();
-  put(P("risk"), `<div class="k">Risk in use${helpBtn("risk")}</div>${meter("Margin", a.margin_eur || 0, s.limits.max_margin_pct, a.equity_eur)}${meter("Open risk", a.open_risk_eur || 0, s.limits.max_open_risk_pct, a.equity_eur)}<p class="note">${s.positions.filter((p) => p.source !== "sunday").length} of ${w.weekly} weekly slots, ${s.positions.filter((p) => p.source === "sunday").length} of ${w.sunday} Sunday slots</p>`);
+  put(P("risk"), `<div class="k">Risk in use${helpBtn("risk")}</div>${meter("Margin", a.margin_eur || 0, s.limits.max_margin_pct, a.equity_eur, s.margin_floor)}${meter("Open risk", a.open_risk_eur || 0, s.limits.max_open_risk_pct, a.equity_eur)}<p class="note">${s.positions.filter((p) => p.source !== "sunday").length} of ${w.weekly} weekly slots, ${s.positions.filter((p) => p.source === "sunday").length} of ${w.sunday} Sunday slots</p>`);
   put(P("sched"), `<div class="k">Next up</div>${scheduleCard(s)}`);
-  put(P("pos"), `<header><h2>Open positions</h2><span class="muted">${s.positions.length || "none"}</span></header>${s.positions.length ? `<div class="scroll"><table class="grid"><thead><tr><th>Contract${helpBtn("source")}</th><th class="num">Size</th><th class="num">Result</th><th>Stop to target${helpBtn("track")}</th><th class="num">Entry</th><th class="num">Closes in</th><th>Stop-loss</th></tr></thead><tbody>${s.positions.map((p) => positionRow(p, s.now)).join("")}</tbody></table></div>` : empty("No open positions", `The next scan is ${until(s.schedule.weekly_scan - s.now)} away. The bot only opens trades that pass every check, so some days it opens none.`)}`);
+  put(P("pos"), `<header><h2>Open positions</h2><span class="muted">${s.positions.length || "none"}</span></header>${s.positions.length ? `<div class="scroll"><table class="grid"><thead><tr><th>Contract${helpBtn("source")}</th><th class="num">Size</th><th class="num">Result</th><th>Stop to target${helpBtn("track")}</th><th class="num">Entry</th><th class="num">Closes in</th><th>Stop-loss</th></tr></thead><tbody>${s.positions.map((p) => positionRow(p, s.now)).join("")}</tbody></table></div>` : empty("No open positions", `The next scan is ${until(s.schedule.weekly_scan - s.now)} away. The bot also scans whenever less than 80% of the account is in use.`)}`);
   const ev = s.events.filter((e) => S.feed === "all" || (S.feed === "trades" ? ["open", "close", "adopt", "extend", "stop_set"].includes(e.kind) : e.level !== "info"));
   put(P("feed"), `<header><h2>Activity</h2>${chips("feed", [["all", "All"], ["trades", "Trades"], ["problems", "Problems"]], S.feed)}</header>${ev.length ? `<ol class="feed">${ev.slice(0, 40).map((e) => `<li class="${esc(e.level)}"><time>${when(e.ts)}</time><span>${esc(e.msg)}</span></li>`).join("")}</ol>` : empty("Nothing here", S.feed === "problems" ? "No problems recorded recently." : "The bot's actions will be listed here.")}`);
 }
@@ -196,6 +196,7 @@ const RULE = {
   scan_hours_utc: ["Scan hour (UTC)"], entry_weekdays: ["Opens trades on"], tiers: ["Signals traded"], sides: ["Directions"], max_positions: ["Positions at once"],
   min_score: ["Minimum score"], hold_scale: ["Holding time multiplier"], extend_on_reconfirm: ["Hold longer when the scan confirms"], max_extensions: ["Times it can hold longer"],
   exit_on_flip: ["Close when the signal reverses"], max_group_side: ["Same side per sector"], max_correlation: ["Correlation between trades"], entry_offset_min: ["Minutes after 16:00 New York"],
+  min_margin_pct: ["Equity always in use, at least", "f%"], target_margin_pct: ["Tops up to", "f%"], max_trade_margin_pct: ["Largest share for one trade", "f%"], rescan_min: ["Retry when short of trades", " min"], stopped_cooldown_h: ["Wait after a stop-loss", " h"],
   max_spread_pct: ["Spread at entry", "%"], max_slippage_pct: ["Slippage at entry", "%"], max_entry_drift_r: ["Price drift since the scan", "R"], margin_min_eur: ["Smallest margin per trade", " €"], margin_max_eur: ["Largest margin per trade", " €"],
   leverage_min: ["Lowest leverage", "x"], leverage_max: ["Highest leverage", "x"], max_margin_pct: ["Equity used as margin", "f%"], max_open_risk_pct: ["Equity at risk, all stops", "f%"],
   max_trade_risk_pct: ["Equity at risk per trade", "f%"], daily_loss_halt_pct: ["Pause after a 24-hour loss of", "f%"], drawdown_halt_pct: ["Halt at a drawdown of", "f%"],

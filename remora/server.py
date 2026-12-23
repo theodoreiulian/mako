@@ -102,6 +102,7 @@ def state():
         "result_eur": adj - start if adj is not None and start else None, "start_equity_eur": start,
         "day_eur": report.change_since(now - 86400, adj), "week_eur": report.change_since(now - 7 * 86400, adj),
         "drawdown": max(0.0, 1 - adj / peak) if adj is not None and (peak := ledger.get_meta("peak_adj_eur")) else 0.0,
+        "margin_floor": strat["deploy"]["min_margin_pct"],
         "limits": {k: strat["risk"][k] for k in ("max_margin_pct", "max_open_risk_pct", "drawdown_halt_pct", "daily_loss_halt_pct")},
         "slots": {"weekly": strat["weekly"]["max_positions"], "sunday": strat["sunday"]["max_positions"]},
         "positions": pos,

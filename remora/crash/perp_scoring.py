@@ -1474,6 +1474,7 @@ def score_and_plan_perp(
     return {
         "score": score,
         "tier": tier,
+        "risk_blockers": risk_blockers,
         "tier_reason": tier_reason,
         "recommended_side": rec_side,
         "best_side": best_side,

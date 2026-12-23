@@ -5,7 +5,7 @@
     "entry_weekdays": [0, 1, 2, 3, 4],
     "tiers": ["strong_trade"],
     "sides": ["long", "short"],
-    "max_positions": 4,
+    "max_positions": 5,
     "min_score": 0,
     "hold_scale": 1.0,
     "extend_on_reconfirm": true,
@@ -18,6 +18,13 @@
     "enabled": true,
     "entry_offset_min": 10,
     "max_positions": 4
+  },
+  "deploy": {
+    "min_margin_pct": 0.8,
+    "target_margin_pct": 0.85,
+    "max_trade_margin_pct": 0.35,
+    "rescan_min": 60,
+    "stopped_cooldown_h": 24
   },
   "execution": {
     "max_spread_pct": 0.5,

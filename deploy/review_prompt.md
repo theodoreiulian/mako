@@ -22,6 +22,8 @@ Also read `docs/bot.md`, `docs/reviews/` (your earlier reports), `docs/backtest-
 - tests for the above (not `tests/test_bot.py`)
 
 Everything else is refused by the gate: the engine, broker, guardrails, order code, deploy scripts, dependencies.
+The owner requires at least 80% of equity in use as margin at all times (the `deploy` settings and `fill` in `policy.py`).
+Never weaken that; improve which trades fill it. Trades opened to keep the floor have tier `tactical_trade` or `watch`.
 Weekly trades keep priority over Sunday trades; a weekly position is never closed to make room for a Sunday trade.
 
 ## How to decide

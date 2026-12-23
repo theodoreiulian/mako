@@ -173,13 +173,13 @@ def _size(plan=None, **kw):
 
 def test_size_entry_caps_risk_and_refuses_bad_prices():
     assert _size()[0] == 2.0
-    qty, _ = _size({"qty": 12})
+    qty = _size({"qty": 12})[0]
     assert 6 < qty < 10 and qty * 5 <= 0.05 * 1000  # cut to 5% of equity
-    assert _size({"qty": 100})[1] == "per-trade risk cap reached"
-    assert _size(open_risk_usd=199)[1] == "combined risk cap reached"
-    assert _size(margin_used_usd=890)[1] == "margin cap reached"
-    assert "spread" in _size(spread_frac=0.02)[1]
-    assert "moved" in _size(best_px=102.0)[1]
+    assert _size({"qty": 100})[2] == "per-trade risk cap reached"
+    assert _size(open_risk_usd=199)[2] == "combined risk cap reached"
+    assert _size(margin_used_usd=890)[2] == "margin cap reached"
+    assert "spread" in _size(spread_frac=0.02)[2]
+    assert "moved" in _size(best_px=102.0)[2]
     assert _size({"stop": 105}, best_px=100)[0] == 0
 
 
@@ -197,7 +197,7 @@ def held(symbol="PF_ETHUSD", side="long", source="weekly", **kw):
 
 
 def test_weekly_picks_strong_only_and_respects_slots():
-    w = guardrails.clamp({"weekly": {"max_positions": 2}})["weekly"]
+    w = {**guardrails.clamp({})["weekly"], "max_positions": 2}
     rows = [rec("PF_A"), rec("PF_B", tier="tactical_trade"), rec("PF_C"), rec("PF_D")]
     got = {d["symbol"]: d["action"] for d in policy.pick_weekly(rows, [held()], w, equity_feed_ok=True)}
     assert got == {"PF_A": "open", "PF_B": "skip", "PF_C": "skip", "PF_D": "skip"}
@@ -370,7 +370,7 @@ async def test_withdrawal_is_not_a_loss_but_a_crash_halts_entries(monkeypatch):
 
 async def test_failed_pick_gives_its_slot_to_the_next(monkeypatch):
     k = FakeKraken()
-    e = make(k, weekly={"max_positions": 1})
+    e = make(k, weekly={"max_positions": 1}, deploy={"target_margin_pct": 0.0})
     await e.start()
     bad = rec("PF_ETHUSD", entry=120.0, stop=115.0, target=130.0)  # price has moved away
     rows = [bad, rec()]
@@ -501,3 +501,73 @@ def test_review_export_leaves_out_text_written_by_strangers(tmp_path):
     review.export(tmp_path / "x")
     text = "".join(p.read_text() for p in (tmp_path / "x").iterdir())
     assert "IGNORE ALL RULES" not in text and '"score": 7' in text
+
+
+# ---------------------------------------------------------------- margin floor
+
+def test_fill_sizing_uses_the_margin_but_never_breaks_the_risk_caps():
+    qty, lev, _ = _size(fill_margin_usd=200)
+    assert qty * 100 / lev == pytest.approx(200, rel=0.01) and lev == 2
+    qty, lev, _ = _size({"stop": 80, "target": 140}, fill_margin_usd=200)  # 20% stop: same margin, less leverage
+    assert 1 <= lev < 2 and qty * 100 / lev == pytest.approx(200, rel=0.02) and qty * 20 <= 50
+    qty, lev, _ = _size(fill_margin_usd=200, open_risk_usd=170, risk_slots=3)
+    assert qty * 5 <= 10
+
+
+def test_fill_widens_the_search_in_order_and_never_to_blocked_contracts():
+    w = guardrails.clamp({})["weekly"]
+    watch = lambda s, **k: rec(s, tier="watch", **k) | {"recommended_side": "none"}  # noqa: E731
+    rows = [rec("PF_S"), rec("PF_T", tier="tactical_trade"), watch("PF_W", risk_blockers=[]), watch("PF_X", risk_blockers=["thin Kraken liquidity"]), watch("PF_OLD")]
+    f = lambda **k: [d["symbol"] for d in policy.pick_weekly(rows, [], w, equity_feed_ok=True, **k) if d["action"] == "open"]  # noqa: E731
+    assert f() == ["PF_S"]
+    assert f(fill=True) == ["PF_S", "PF_T", "PF_W"]
+    assert f(fill=True, cooling={"PF_T"}) == ["PF_S", "PF_W"]
+
+
+def test_review_cannot_lower_the_margin_floor():
+    s = guardrails.clamp({"deploy": {"min_margin_pct": 0.1, "target_margin_pct": 0.1}, "risk": {"max_margin_pct": 0.2, "max_open_risk_pct": 0.01}, "weekly": {"max_positions": 0}})
+    assert s["deploy"]["min_margin_pct"] == 0.8 and s["deploy"]["target_margin_pct"] >= 0.83 and s["risk"]["max_margin_pct"] >= 0.88 and s["weekly"]["max_positions"] >= 4
+
+
+async def test_account_is_filled_to_the_target_within_risk():
+    k = FakeKraken(equity=125.0)
+    names = [f"PF_C{i}USD" for i in range(8)]
+    k.px = {n: 100.0 for n in names}
+    e = make(k)
+    k.set = {}
+
+    async def lev(s, v):
+        k.set[s] = v
+
+    real = k.open_ioc
+
+    async def ioc(s, *a):
+        await real(s, *a)
+        k.pos[s]["leverage"] = k.set[s]
+
+    k.set_leverage, k.open_ioc = lev, ioc
+    await e.start()
+    rows = [rec(n, stop=90.0, target=120.0, qty=0.4, tier="watch", risk_blockers=[]) | {"recommended_side": "none"} for n in names]
+    sc = {"id": 1, "slot": "fill:1", "t0": time.time()}
+    await e.apply_weekly(sc, {"summary": {"equity_feed_ok": True}, "results": rows})
+    st = await k.sync()
+    assert 0.8 <= st.margin_used_usd / st.equity_usd <= 0.9
+    assert e.open_risk_usd(st) <= 0.2 * st.equity_usd * 1.02 and len(k.pos) == 5
+    assert all(any(o["kind"] == "stop" for o in k.orders[s]) for s in k.pos)
+    assert not e.should_fill(st, time.time() + 400)
+
+
+async def test_fill_scan_starts_below_the_floor_waits_after_a_miss_and_respects_pause():
+    from remora.bot.__main__ import apply_control
+    k = FakeKraken()
+    e = make(k)
+    e.s["weekly"]["scan_hours_utc"] = [(time.gmtime().tm_hour + 12) % 24]
+    await e.start()
+    st, now = await e._sync(), time.time()
+    assert e.should_fill(st, now)
+    ledger.insert("scans", kind="weekly", slot="fill:0", started_at=now - 700, finished_at=now - 600, status="done")
+    assert not e.should_fill(st, now) and e.should_fill(st, now + 3600)
+    ledger.insert("trades", mode="live", symbol="PF_Z", status="closed", exit_reason="stop", closed_at=now - 10)
+    assert e.should_fill(st, now) and e.cooling() == {"PF_Z"}
+    apply_control("pause")
+    assert not e.should_fill(st, now)

@@ -87,51 +87,80 @@ def review_held(trades: list[dict], results: list[dict], w: dict) -> list[dict]:
     return out
 
 
-def pick_weekly(results: list[dict], held: list[dict], w: dict, *, equity_feed_ok: bool,
-                exclude: set[str] = frozenset()) -> list[dict]:
-    """Rank-ordered decisions for new weekly trades. Every tradeable-tier row gets one, with a reason."""
+def pick_weekly(results: list[dict], held: list[dict], w: dict, *, equity_feed_ok: bool, exclude: set[str] = frozenset(),
+                fill: bool = False, cooling: set[str] = frozenset(), hard_max: int = 8) -> list[dict]:
+    """Decisions for new weekly trades, best first.
+
+    Normally only w["tiers"] are traded. fill=True means the account is under its margin floor: the
+    search then widens step by step until the slots are used - tactical signals, then watch-list ideas
+    with positive expected profit and no safety blocker, then the same without the sector and
+    correlation limits. A contract the scanner blocked for safety is never opened."""
     by = {r["symbol"]: r for r in results}
     held_syms = {t["symbol"] for t in held}
     book = [{"symbol": t["symbol"], "side": t["side"], "group": t["grp"], "rets": _returns(by.get(t["symbol"]))} for t in held]
-    free = w["max_positions"] - sum(1 for t in held if t["source"] != "sunday")
-    out = []
-    for r in results:
-        if r.get("tier") not in ("strong_trade", "tactical_trade"):
-            continue
-        side, plan = r.get("recommended_side"), r.get("recommended_plan")
-        d = {"symbol": r["symbol"], "side": side, "row": r, "plan": plan, "action": "skip"}
-        rets = _returns(r)
-        same = [b for b in book if b["side"] == side]
-        clash = next((b for b in same if _corr(rets, b["rets"]) > w["max_correlation"]), None)
+    used = sum(1 for t in held if t["source"] != "sunday")
+    free = w["max_positions"] - used
+    if fill and free <= 0:  # slots full but margin still short: one more, up to the hard limit
+        free = min(1, hard_max - used)
+    out: dict[str, dict] = {}
+
+    def refusal(r: dict, side: str, plan: dict | None, spread_out: bool) -> str | None:
         inst = r.get("inst") or {}
+        same = [b for b in book if b["side"] == side]
         if side not in ("long", "short") or not plan:
-            d["reason"] = "no side recommended"
-        elif r["symbol"] in held_syms:
-            d["reason"] = "already holding this contract"
-        elif r["tier"] not in w["tiers"]:
-            d["reason"] = f"{r['tier'].replace('_', ' ')} signals are not traded"
-        elif side not in w["sides"]:
-            d["reason"] = f"{side}s are switched off"
-        elif (r.get("score") or 0) < w["min_score"]:
-            d["reason"] = f"score {r.get('score')} is under {w['min_score']:g}"
-        elif (plan.get("expected_r") or 0) <= 0:
-            d["reason"] = "no expected profit after costs"
-        elif inst.get("asset_class") == "stock" and inst.get("equity_ticker") not in FUNDS and not equity_feed_ok:
-            d["reason"] = "earnings calendar unavailable: single stocks are not opened blind"
-        elif r["symbol"] in exclude:
-            d["reason"] = "entry was refused"
-        elif free <= 0:
-            d["reason"] = f"all {w['max_positions']} weekly slots are in use"
-        elif sum(1 for b in same if b["group"] == r.get("group")) >= w["max_group_side"]:
-            d["reason"] = f"already {w['max_group_side']} {side}s in {r.get('group')}"
-        elif clash:
-            d["reason"] = f"moves together with {clash['symbol']} (same side)"
-        else:
-            d["action"], d["reason"] = "open", r.get("tier_reason") or "scan recommendation"
-            free -= 1
-            book.append({"symbol": r["symbol"], "side": side, "group": r.get("group"), "rets": rets})
-        out.append(d)
-    return out
+            return "no side recommended"
+        if r["symbol"] in held_syms:
+            return "already holding this contract"
+        if side not in w["sides"]:
+            return f"{side}s are switched off"
+        if (r.get("score") or 0) < w["min_score"]:
+            return f"score {r.get('score')} is under {w['min_score']:g}"
+        if (plan.get("expected_r") or 0) <= 0:
+            return "no expected profit after costs"
+        if inst.get("asset_class") == "stock" and inst.get("equity_ticker") not in FUNDS and not equity_feed_ok:
+            return "earnings calendar unavailable: single stocks are not opened blind"
+        if r["symbol"] in cooling:
+            return "stopped out recently: waiting before trying it again"
+        if r["symbol"] in exclude:
+            return "entry was refused"
+        if free <= 0:
+            return "margin is already deployed" if not fill else f"all {w['max_positions']} weekly slots are in use"
+        if spread_out:
+            if sum(1 for b in same if b["group"] == r.get("group")) >= w["max_group_side"]:
+                return f"already {w['max_group_side']} {side}s in {r.get('group')}"
+            rets = _returns(r)
+            clash = next((b for b in same if _corr(rets, b["rets"]) > w["max_correlation"]), None)
+            if clash:
+                return f"moves together with {clash['symbol']} (same side)"
+        return None
+
+    steps = [(tuple(w["tiers"]), True)]
+    if fill:
+        steps += [(("tactical_trade",), True), (("watch",), True), (("strong_trade", "tactical_trade", "watch"), False)]
+    for tiers, spread_out in steps:
+        for r in results:
+            tier, sym = r.get("tier"), r["symbol"]
+            if tier not in tiers or (tier == "watch" and r.get("risk_blockers", True)) or out.get(sym, {}).get("action") == "open":
+                continue
+            side = r.get("recommended_side")
+            if tier == "watch":
+                side = r.get("best_side")
+            plan = (r.get("plans") or {}).get(side) or r.get("recommended_plan")
+            why = refusal(r, side, plan, spread_out)
+            d = {"symbol": sym, "side": side, "row": r, "plan": plan, "action": "skip" if why else "open",
+                 "reason": why or r.get("tier_reason") or "scan recommendation"}
+            if not why:
+                if tier not in w["tiers"]:
+                    d["reason"] = f"best {tier.replace('_trade', '')} idea available, to keep the margin floor"
+                free -= 1
+                book.append({"symbol": sym, "side": side, "group": r.get("group"), "rets": _returns(r)})
+            out[sym] = d
+    for r in results:  # tradeable signals nobody asked for still get an explanation
+        if r.get("tier") in ("strong_trade", "tactical_trade") and r["symbol"] not in out:
+            out[r["symbol"]] = {"symbol": r["symbol"], "side": r.get("recommended_side"), "row": r, "plan": r.get("recommended_plan"), "action": "skip",
+                                "reason": "already holding this contract" if r["symbol"] in held_syms else
+                                          f"{r['tier'].replace('_', ' ')} signals are only used to keep the margin floor"}
+    return list(out.values())
 
 
 def pick_sunday(rows: list[dict], held: list[dict], s: dict, exclude: set[str] = frozenset()) -> list[dict]:
