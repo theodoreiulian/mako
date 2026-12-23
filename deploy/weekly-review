@@ -3,7 +3,8 @@
 # the release that is live now, decides whether the edits deploy. Runs as root from a systemd timer;
 # Claude itself runs as an ordinary user, sandboxed, with no access to the API keys or the ledger.
 set -uo pipefail
-REPO=/opt/mako/repo OWNER=teddy LIVE=/opt/mako/current
+REPO=/opt/mako/repo LIVE=/opt/mako/current
+OWNER=$(stat -c %U "$REPO")  # the ordinary user who owns the checkout
 export HOME=/root
 exec 9>/run/mako-review.lock; flock -n 9 || { echo "a review is already running"; exit 0; }
 

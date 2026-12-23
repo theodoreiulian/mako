@@ -3,6 +3,9 @@ name = "mako"
 version = "0.1.0"
 description = "Autonomous trading bot for Kraken Futures perpetuals, with a monitoring dashboard."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["trading-bot", "kraken", "perpetual-futures", "algorithmic-trading", "claude-code"]
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",
@@ -15,6 +18,10 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-asyncio>=0.23"]
+
+[project.urls]
+Repository = "https://github.com/theodoreiulian/mako"
+Issues = "https://github.com/theodoreiulian/mako/issues"
 
 [project.scripts]
 mako = "mako.server:main"

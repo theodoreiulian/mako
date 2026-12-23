@@ -1,0 +1,18 @@
+name: Bug report
+description: Something doesn't work as it should
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "Never paste API keys, and remove account details from logs and screenshots."
+  - type: textarea
+    id: what
+    attributes: { label: What happened, description: "What you did, what you expected and what you got instead." }
+    validations: { required: true }
+  - type: textarea
+    id: logs
+    attributes: { label: Logs, render: text }
+  - type: input
+    id: env
+    attributes: { label: Environment, placeholder: "macOS 15, Python 3.13, commit abc1234" }
+    validations: { required: true }

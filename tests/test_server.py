@@ -40,3 +40,24 @@ def test_controls_need_the_header_and_a_local_host(client):
     ledger.set_meta("live", {"ts": time.time(), "equity_eur": 1, "adj_eur": 1, "eurusd": 1.0})
     assert client.get("/api/state").json()["status"] == "paused"
     assert client.post("/api/control", json={"action": "sell"}, headers=H).status_code == 400
+
+
+def test_demo_fills_every_view_without_touching_the_real_ledger(client, tmp_path, monkeypatch):
+    from mako import demo
+
+    monkeypatch.setattr(demo, "_tick", lambda: None)
+    demo.start()
+    assert tmp_path not in ledger.DB_PATH.parents and not ledger.rows("SELECT 1 FROM trades WHERE mode!='demo'")
+    s = client.get("/api/state").json()
+    assert s["mode"] == "demo" and s["status"] == "running" and len(s["positions"]) == 5
+    assert s["account"]["margin_eur"] <= s["limits"]["max_margin_pct"] * s["account"]["equity_eur"]
+    assert s["account"]["open_risk_eur"] <= s["limits"]["max_open_risk_pct"] * s["account"]["equity_eur"]
+    assert client.get("/api/trades").json()["trades"] and client.get("/api/signals").json()["decisions"] and client.get("/api/reviews").json()["reviews"]
+
+
+@pytest.mark.parametrize("day", range(7))
+def test_demo_works_on_any_weekday(client, day):
+    from mako import demo
+
+    demo.fill(1798070400.0 + day * 86400 + 3600 * day * 3)
+    assert client.get("/api/trades").json()["trades"]

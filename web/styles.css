@@ -55,9 +55,7 @@ h2, h3, p { margin: 0; }
   display: flex; align-items: center; gap: 20px;
   background: var(--panel); border-bottom: 1px solid var(--line);
 }
-.mark { width: 30px; height: 14px; flex: none; }
-.mark path { fill: var(--text); }
-.mark ellipse { fill: var(--panel); }
+.mark { width: 66px; height: 24px; flex: none; color: var(--text); }
 .views { display: flex; gap: 2px; background: var(--strip); border: 1px solid var(--line); border-radius: var(--r-badge); padding: 2px; }
 .view {
   padding: 5px 12px; border-radius: var(--r-badge); color: var(--mute); text-decoration: none;
@@ -272,3 +270,4 @@ dialog form { display: flex; justify-content: flex-end; gap: 8px; }
   .chips button { padding: 7px 9px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.tag.demo { color: var(--warn); font-weight: 600; }

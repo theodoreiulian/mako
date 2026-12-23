@@ -3,6 +3,7 @@ trade. Its only writes are three requests the engine picks up: pause, resume, cl
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import threading
@@ -202,6 +203,11 @@ async def control(body: dict):
 def main() -> None:
     import uvicorn
 
+    ap = argparse.ArgumentParser(prog="mako", description="Mako dashboard")
+    ap.add_argument("--demo", action="store_true", help="show an invented account; needs no API keys and touches no real data")
+    if ap.parse_args().demo:
+        from . import demo
+        demo.start()
     port = int(os.getenv("MAKO_PORT", "8787"))
     url = f"http://127.0.0.1:{port}"
     if os.getenv("MAKO_NO_BROWSER") != "1":
