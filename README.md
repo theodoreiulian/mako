@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="Mako, the futures trading bot that rewrites its own rules" width="100%">
+  <img src="docs/assets/banner.png" alt="Mako. Autonomous trading bot for Kraken futures" width="100%">
 </p>
 
 <p align="center">
@@ -37,9 +37,7 @@ uv run mako --demo
 
 Your browser opens the dashboard with an invented account to click through.
 
-## A shark that never stops swimming
-
-Real makos have to keep moving to breathe. This one has a market to patrol.
+## What Mako does
 
 ### 🦈 It hunts the whole market
 
