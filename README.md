@@ -39,7 +39,7 @@ Your browser opens the dashboard with an invented account to click through.
 
 ## What Mako does
 
-### 🦈 It hunts the whole market
+### It hunts the whole market
 
 Bitcoin, gold, the Nasdaq, single stocks: if Kraken lists a perpetual on it, Mako scores it, long and short, on seven
 pillars from positioning to price action. Every contract that scores 70 or more gets opened, as far as the risk caps
@@ -47,25 +47,25 @@ allow. You can see each decision and the reason for it.
 
 ![The signals page: every contract the scan found, its score, and why the bot opened it or not](docs/assets/signals.png)
 
-### 🧠 It rewrites its own playbook
+### It rewrites its own playbook
 
 Every Saturday, Claude Code reads the week's trades, tests its theories against the evidence and edits the strategy
 code. It explains itself in a plain-English report, including when the right move is to change nothing.
 
 ![The reviews page: weekly reports and the current trading rules with their hard limits](docs/assets/reviews.png)
 
-### 🔒 It can't rewrite the safety rules
+### It can't rewrite the safety rules
 
 The AI proposes, and plain code decides. A gate with no AI in it rejects any edit to the risk limits, the order code or
 the gate itself. What's left must pass the full test suite and a real market scan. If the bot isn't healthy on the new
 code, the server restores the old version.
 
-### 🛟 Your stops outlive the bot
+### Your stops outlive the bot
 
 Each stop-loss rests at Kraken, not in Mako's memory. If the server dies at 3 a.m., your stops are still there. A new
 position that can't get its stop is closed.
 
-### 👀 It learns from the ones that got away
+### It learns from the ones that got away
 
 Mako follows every signal to its outcome, including the trades it didn't take. Each review gets far more evidence than
 the account's own trades could provide.
@@ -236,7 +236,7 @@ Past experiments and their results are in [docs/backtest-results.md](docs/backte
 ## Join in
 
 Have a strategy to test, a data source to add or a bug to squash? Start with [CONTRIBUTING.md](CONTRIBUTING.md), or
-[open an issue](https://github.com/theodoreiulian/mako/issues/new/choose). If you like where this is going, a ⭐ helps
+[open an issue](https://github.com/theodoreiulian/mako/issues/new/choose). If you like where this is going, a star helps
 other people find it.
 
 ## Risk and license
