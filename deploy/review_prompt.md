@@ -35,6 +35,7 @@ Weekly trades keep priority over Sunday trades; a weekly position is never close
 4. Change a rule only if the effect has a reason, holds in more than one period or subset, and is large against its
    standard error (about 2 or more, over at least 8 different scans). Fixing a clear fault needs no such sample.
 5. At most two strategy changes a week, small enough to judge next week. Never raise risk because of a good week.
+   The hard limits are wide on purpose: they are the edge, not a target. Move a risk setting in small steps, with evidence.
    "No change" is a good and common answer: say what you are waiting to see.
 6. Hit rate is a property of the stop and target distances, not of skill. Judge average R after costs.
 

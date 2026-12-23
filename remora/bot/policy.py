@@ -88,7 +88,7 @@ def review_held(trades: list[dict], results: list[dict], w: dict) -> list[dict]:
 
 
 def pick_weekly(results: list[dict], held: list[dict], w: dict, *, equity_feed_ok: bool, exclude: set[str] = frozenset(),
-                fill: bool = False, cooling: set[str] = frozenset(), hard_max: int = 8) -> list[dict]:
+                fill: bool = False, cooling: set[str] = frozenset(), hard_max: int = 12) -> list[dict]:
     """Decisions for new weekly trades, best first.
 
     Normally only w["tiers"] are traded. fill=True means the account is under its margin floor: the

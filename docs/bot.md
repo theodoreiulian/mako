@@ -41,8 +41,18 @@ scan does not open single stocks; funds (SPY, QQQ…), index, commodity and cryp
 ## Limits
 
 `remora/bot/strategy.json` holds the rules; `remora/bot/guardrails.py` holds bounds nothing can exceed, the review included.
-At most 5% of equity at risk per trade, 20% across all stops, 90% used as margin, 10x leverage. New trades stop after an 8%
-loss in 24 hours (lifts by itself) or a 25% drawdown (needs Resume). Deposits and withdrawals do not count as profit or loss.
+
+| | Now | A review may go as far as |
+|---|---|---|
+| Equity at risk per trade | 5% | 10% |
+| Equity at risk across all stops | 20% | 50% |
+| Equity used as margin | 80% to 90% | 80% to 95% |
+| Leverage | 2x to 10x | 10x (Kraken's cap) |
+| Weekly positions | 5 | 12 |
+| Loss in 24 hours that stops new trades (lifts by itself) | 8% | 25% |
+| Drawdown that stops new trades (needs Resume) | 25% | 50% |
+
+ Deposits and withdrawals do not count as profit or loss.
 There is no withdrawal or transfer code anywhere.
 
 ## Weekly review

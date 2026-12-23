@@ -159,9 +159,9 @@ def test_strategy_file_is_within_hard_limits():
 def test_clamp_never_exceeds_limits_even_on_garbage():
     s = guardrails.clamp({"risk": {"leverage_max": 50, "max_trade_risk_pct": 0.5, "max_open_risk_pct": "nan", "drawdown_halt_pct": 9},
                           "weekly": {"max_positions": 99, "tiers": ["watch", "strong_trade"], "scan_hours_utc": [99]}, "evil": {"x": 1}})
-    assert s["risk"]["leverage_max"] == 10 and s["risk"]["max_trade_risk_pct"] == 0.05
-    assert s["risk"]["max_open_risk_pct"] <= 0.30 and s["risk"]["drawdown_halt_pct"] == 0.30
-    assert s["weekly"]["max_positions"] == 8 and s["weekly"]["tiers"] == ["strong_trade"] and "evil" not in s
+    assert s["risk"]["leverage_max"] == 10 and s["risk"]["max_trade_risk_pct"] == 0.10
+    assert s["risk"]["max_open_risk_pct"] <= 0.50 and s["risk"]["drawdown_halt_pct"] == 0.50
+    assert s["weekly"]["max_positions"] == 12 and s["weekly"]["tiers"] == ["strong_trade"] and "evil" not in s
 
 
 def _size(plan=None, **kw):

@@ -17,19 +17,20 @@ STRATEGY_PATH = Path(__file__).with_name("strategy.json")
 # (low, high) for every numeric knob.
 BOUNDS: dict[str, dict[str, tuple[float, float]]] = {
     "weekly": {
-        "max_positions": (4, 8), "min_score": (0, 100), "hold_scale": (0.25, 2.0), "max_extensions": (0, 4),
-        "max_group_side": (1, 4), "max_correlation": (0.3, 0.95),
+        "max_positions": (4, 12), "min_score": (0, 100), "hold_scale": (0.1, 4.0), "max_extensions": (0, 10),
+        "max_group_side": (1, 8), "max_correlation": (0.2, 1.0),
     },
-    "sunday": {"entry_offset_min": (0, 90), "max_positions": (0, 8)},
-    # The owner's rule (2026-12-23): at least 80% of equity is always deployed as margin. The bounds
-    # below keep the weekly review from undoing it, directly or by starving it of slots or risk.
-    "deploy": {"min_margin_pct": (0.8, 0.85), "target_margin_pct": (0.83, 0.9), "max_trade_margin_pct": (0.2, 0.5),
-               "rescan_min": (15, 240), "stopped_cooldown_h": (0, 72)},
-    "execution": {"max_spread_pct": (0.05, 1.0), "max_slippage_pct": (0.05, 1.0), "max_entry_drift_r": (0.05, 0.5)},
+    "sunday": {"entry_offset_min": (0, 95), "max_positions": (0, 12)},
+    # The owner's rule (2026-12-23): at least 80% of equity is always deployed as margin. The lower bounds
+    # here, on weekly slots and on risk keep the weekly review from undoing it, directly or by starving it.
+    "deploy": {"min_margin_pct": (0.8, 0.9), "target_margin_pct": (0.83, 0.95), "max_trade_margin_pct": (0.2, 0.8),
+               "rescan_min": (10, 720), "stopped_cooldown_h": (0, 168)},
+    "execution": {"max_spread_pct": (0.05, 2.0), "max_slippage_pct": (0.05, 2.0), "max_entry_drift_r": (0.05, 1.0)},
     "risk": {
-        "margin_min_eur": (1, 500), "margin_max_eur": (1, 100_000), "leverage_min": (1, 5), "leverage_max": (1, 10),
-        "max_margin_pct": (0.88, 0.9), "max_open_risk_pct": (0.15, 0.30), "max_trade_risk_pct": (0.02, 0.05),
-        "daily_loss_halt_pct": (0.02, 0.12), "drawdown_halt_pct": (0.05, 0.30),
+        # 10x is Kraken's own cap for EU retail accounts.
+        "margin_min_eur": (1, 500), "margin_max_eur": (1, 100_000), "leverage_min": (1, 10), "leverage_max": (1, 10),
+        "max_margin_pct": (0.88, 0.95), "max_open_risk_pct": (0.15, 0.50), "max_trade_risk_pct": (0.01, 0.10),
+        "daily_loss_halt_pct": (0.02, 0.25), "drawdown_halt_pct": (0.05, 0.50),
     },
 }
 INT_KEYS = {"rescan_min", "max_positions", "max_extensions", "max_group_side", "entry_offset_min"}
@@ -64,7 +65,7 @@ def clamp(raw: dict) -> dict:
             sec[k] = v
         out[section] = sec
     w, r = out["weekly"], out["risk"]
-    w["scan_hours_utc"] = sorted({int(h) for h in w["scan_hours_utc"] if 0 <= int(h) <= 23})[:4] or [16]
+    w["scan_hours_utc"] = sorted({int(h) for h in w["scan_hours_utc"] if 0 <= int(h) <= 23})[:12] or [16]
     w["entry_weekdays"] = sorted({int(d) for d in w["entry_weekdays"] if 0 <= int(d) <= 6})
     w["tiers"] = [t for t in w["tiers"] if t in TIERS]
     w["sides"] = [s for s in w["sides"] if s in ("long", "short")]
