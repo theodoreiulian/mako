@@ -3,12 +3,10 @@
 from __future__ import annotations
 
 import numpy as np
-from fastapi.testclient import TestClient
 
 from remora import storage
 from remora.config import Settings, update_settings
 from remora.crash import macro, scoring, universe
-from remora.server import app
 
 
 def _synth_ohlc(n: int = 240, crash_last_5: float = -0.14, seed: int = 7) -> dict[str, np.ndarray]:
@@ -248,30 +246,3 @@ def test_storage_crash_tables_and_settings(tmp_path, monkeypatch):
     s = update_settings(Settings(), {"spot_capital_eur": 2500, "crash_mode": "spot", "capital_eur": 300}, persist=False)
     assert s.capital_eur == 300.0
     assert not any(k.startswith("spot_") or k.startswith("crash_") for k in s.to_dict())
-
-
-def test_server_crash_endpoints(tmp_path, monkeypatch):
-    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test_api.db")
-    storage.init()
-    client = TestClient(app)
-
-    r_home = client.get("/")
-    assert r_home.status_code == 200
-    assert 'data-view="crash"' in r_home.text
-    assert 'id="crashView"' in r_home.text
-
-    r_js = client.get("/static/crash.js")
-    assert r_js.status_code == 200
-    assert "initCrash" in r_js.text
-
-    r_st = client.get("/api/crash/status")
-    assert r_st.status_code == 200
-    js = r_st.json()
-    assert js["running"] is False
-    assert js["mode"] == "perps"
-    assert "positioning" in js["stage_order"]
-    assert "spot_capital_eur" not in js["settings"]
-
-    r_lat = client.get("/api/crash/latest")
-    assert r_lat.status_code == 200
-    assert r_lat.json()["scan"] is None

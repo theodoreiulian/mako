@@ -1,0 +1,152 @@
+"""The bot's trading decisions, as pure functions: what to open, extend or close, and why.
+
+Priority rule: weekly trades come first. A weekly position is only ever closed by its own stop,
+target, deadline or a reversed signal, never to make room for a Sunday trade; Sunday trades get
+whatever margin, risk and contracts the weekly book leaves free.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+import numpy as np
+
+SLOT_CATCHUP_S = 2 * 3600
+
+
+# ------------------------------------------------------------------ schedule
+
+def weekly_slot(now: float, hours: list[int]) -> tuple[str, float] | None:
+    """The scan slot that is due at `now` (key, slot time), if any started within the catch-up window."""
+    d = datetime.fromtimestamp(now, timezone.utc)
+    for h in sorted(hours, reverse=True):
+        t = d.replace(hour=h, minute=0, second=0, microsecond=0).timestamp()
+        if t <= now < t + SLOT_CATCHUP_S:
+            return f"weekly:{d:%Y-%m-%d}T{h:02d}", t
+    return None
+
+
+def next_weekly_slot(now: float, hours: list[int]) -> float:
+    d = datetime.fromtimestamp(now, timezone.utc)
+    for day in range(2):
+        for h in sorted(hours):
+            t = d.replace(hour=h, minute=0, second=0, microsecond=0).timestamp() + day * 86400
+            if t > now:
+                return t
+    return now + 86400
+
+
+def can_enter_weekly(now: float, weekdays: list[int]) -> bool:
+    return datetime.fromtimestamp(now, timezone.utc).weekday() in weekdays
+
+
+def sunday_entry_at(sched: dict, offset_min: int) -> float:
+    return min(sched["best_from"] + offset_min * 60, sched["window_close"] - 600)
+
+
+# ------------------------------------------------------------------ weekly book
+
+def _returns(row: dict | None) -> np.ndarray | None:
+    bars = (row or {}).get("chart_4h") or []
+    c = np.array([b[4] for b in bars[-43:]], dtype=float)
+    return np.diff(np.log(c)) if len(c) >= 25 and (c > 0).all() else None
+
+
+def _corr(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    if a is None or b is None:
+        return 0.0
+    n = min(len(a), len(b))
+    if n < 24:
+        return 0.0
+    r = float(np.corrcoef(a[-n:], b[-n:])[0, 1])
+    return r if np.isfinite(r) else 0.0
+
+
+def review_held(trades: list[dict], results: list[dict], w: dict) -> list[dict]:
+    """What the new scan says about positions already open: extend, close on a reversed signal, or hold."""
+    by = {r["symbol"]: r for r in results}
+    out = []
+    for t in trades:
+        if t["source"] == "sunday" or t["status"] != "open":
+            continue
+        r = by.get(t["symbol"])
+        tradeable = bool(r) and r.get("tier") in w["tiers"]
+        side = (r or {}).get("recommended_side")
+        base = {"trade": t, "symbol": t["symbol"], "side": t["side"], "row": r}
+        if tradeable and side == t["side"]:
+            if w["extend_on_reconfirm"] and (t["extensions"] or 0) < w["max_extensions"]:
+                out.append({**base, "action": "extend", "reason": "scan confirms the position again: holding longer"})
+            else:
+                out.append({**base, "action": "hold", "reason": "scan confirms the position again"})
+        elif tradeable and side in ("long", "short") and w["exit_on_flip"]:
+            out.append({**base, "action": "close", "reason": f"scan now recommends the opposite side ({side})"})
+        else:
+            out.append({**base, "action": "hold", "reason": "holding until stop, target or deadline"})
+    return out
+
+
+def pick_weekly(results: list[dict], held: list[dict], w: dict, *, equity_feed_ok: bool,
+                exclude: set[str] = frozenset()) -> list[dict]:
+    """Rank-ordered decisions for new weekly trades. Every tradeable-tier row gets one, with a reason."""
+    by = {r["symbol"]: r for r in results}
+    held_syms = {t["symbol"] for t in held}
+    book = [{"symbol": t["symbol"], "side": t["side"], "group": t["grp"], "rets": _returns(by.get(t["symbol"]))} for t in held]
+    free = w["max_positions"] - sum(1 for t in held if t["source"] != "sunday")
+    out = []
+    for r in results:
+        if r.get("tier") not in ("strong_trade", "tactical_trade"):
+            continue
+        side, plan = r.get("recommended_side"), r.get("recommended_plan")
+        d = {"symbol": r["symbol"], "side": side, "row": r, "plan": plan, "action": "skip"}
+        rets = _returns(r)
+        same = [b for b in book if b["side"] == side]
+        clash = next((b for b in same if _corr(rets, b["rets"]) > w["max_correlation"]), None)
+        inst = r.get("inst") or {}
+        if side not in ("long", "short") or not plan:
+            d["reason"] = "no side recommended"
+        elif r["symbol"] in held_syms:
+            d["reason"] = "already holding this contract"
+        elif r["tier"] not in w["tiers"]:
+            d["reason"] = f"{r['tier'].replace('_', ' ')} signals are not traded"
+        elif side not in w["sides"]:
+            d["reason"] = f"{side}s are switched off"
+        elif (r.get("score") or 0) < w["min_score"]:
+            d["reason"] = f"score {r.get('score')} is under {w['min_score']:g}"
+        elif (plan.get("expected_r") or 0) <= 0:
+            d["reason"] = "no expected profit after costs"
+        elif inst.get("equity_ticker") and inst.get("asset_class") == "stock" and not equity_feed_ok:
+            d["reason"] = "earnings calendar unavailable: single stocks are not opened blind"
+        elif r["symbol"] in exclude:
+            d["reason"] = "entry was refused"
+        elif free <= 0:
+            d["reason"] = f"all {w['max_positions']} weekly slots are in use"
+        elif sum(1 for b in same if b["group"] == r.get("group")) >= w["max_group_side"]:
+            d["reason"] = f"already {w['max_group_side']} {side}s in {r.get('group')}"
+        elif clash:
+            d["reason"] = f"moves together with {clash['symbol']} (same side)"
+        else:
+            d["action"], d["reason"] = "open", r.get("tier_reason") or "scan recommendation"
+            free -= 1
+            book.append({"symbol": r["symbol"], "side": side, "group": r.get("group"), "rets": rets})
+        out.append(d)
+    return out
+
+
+def pick_sunday(rows: list[dict], held: list[dict], s: dict, exclude: set[str] = frozenset()) -> list[dict]:
+    """Largest weekend moves first, in contracts the weekly book does not already hold."""
+    held_syms = {t["symbol"] for t in held}
+    free = s["max_positions"] - sum(1 for t in held if t["source"] == "sunday")
+    out = []
+    for r in sorted((x for x in rows if x.get("plan")), key=lambda x: -abs(x["move"])):
+        d = {"symbol": r["symbol"], "side": r["signal"], "row": r, "plan": r["plan"], "action": "skip"}
+        if r["symbol"] in held_syms:
+            d["reason"] = "already held as a weekly position, which has priority"
+        elif r["symbol"] in exclude:
+            d["reason"] = "entry was refused"
+        elif free <= 0:
+            d["reason"] = f"all {s['max_positions']} Sunday slots are in use"
+        else:
+            d["action"], d["reason"] = "open", f"moved {r['move'] * 100:+.1f}% since Friday's close"
+            free -= 1
+        out.append(d)
+    return out

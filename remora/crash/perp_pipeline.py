@@ -475,6 +475,8 @@ class PerpCrashScanner:
         # 6. Quantitative 7-Pillar Scoring, Dual-Side Plans & Optimal Sizing
         self.stage("score", len(insts) * 2)
         spy_closes = macro_data.get("_spy_closes")
+        if spy_closes is None or len(spy_closes) < 10:  # Nasdaq unreachable: use Kraken's own SPY perp
+            spy_closes = ((candles_by_sym.get("PF_SPYXUSD") or {}).get("1d") or {}).get("c", np.array([]))
         btc_closes = btc_c1d
 
         bundles: list[dict] = []
@@ -557,56 +559,65 @@ class PerpCrashScanner:
         cal = cal_mod.Calibration()
         rk = edge_mod.Ranker()
 
+        broken: set[str] = set()
         for b in bundles:
-            inst_d = b["inst"]
-            # Run the equity scorer for equity/ETF perps to reuse its quality/valuation/catalyst pillars
-            eq_cat = None
-            if inst_d.get("equity_ticker"):
-                eq_tick = inst_d["equity_ticker"]
-                eq_ohlc = b.get("_eq_ohlc") if len((b.get("_eq_ohlc") or {}).get("c", [])) >= 5 else (b["_candles"].get("1d") or {"t": np.array([]), "o": np.array([]), "h": np.array([]), "l": np.array([]), "c": np.array([]), "v": np.array([])})
-                eq_bundle = {
-                    "underlying": eq_tick,
-                    "name": b["name"],
-                    "inst": {
-                        "tradability": "online_24_7",
-                        "is_etf": eq_tick in universe.KNOWN_ETFS,
-                        "is_leveraged": eq_tick in universe.LEVERAGED_ETFS,
-                        "is_pre_ipo": False,
-                        "cohorts": universe.classify_cohort(eq_tick, eq_tick in universe.KNOWN_ETFS),
-                        "kraken_mid": b["tk"]["price"],
-                        "kraken_spread_pct": b["tk"]["spread_frac"] * 100.0,
-                        "kraken_vol_24h_usd": b["tk"]["volume_usd"],
-                    },
-                    "tech": scoring.compute_technicals(eq_ohlc, spy_closes) if len(eq_ohlc.get("c", [])) >= 5 else {"ok": False},
-                    "summary": b["equity_summary"],
-                    "financials": b["equity_financials"],
-                    "analysts": b["equity_analysts"],
-                    "_dip_bt": b["_eq_bt"],
-                    "news": b["news"],
-                }
-                eq_sc = scoring.score_ticker(eq_bundle, macro_data, pooled_eq_bt, earnings_cal=earnings_cal)
-                b["equity_score"] = {
-                    "score": eq_sc["score"],
-                    "tier": eq_sc["tier"],
-                    "pillars": eq_sc["pillars"],
-                    "valuation_metrics": eq_sc["valuation_metrics"],
-                    "archetype": eq_sc["archetype"],
-                }
-                eq_cat = eq_sc["catalysts"]
+            try:
+                inst_d = b["inst"]
+                # Run the equity scorer for equity/ETF perps to reuse its quality/valuation/catalyst pillars
+                eq_cat = None
+                if inst_d.get("equity_ticker"):
+                    eq_tick = inst_d["equity_ticker"]
+                    eq_ohlc = b.get("_eq_ohlc") if len((b.get("_eq_ohlc") or {}).get("c", [])) >= 5 else (b["_candles"].get("1d") or {"t": np.array([]), "o": np.array([]), "h": np.array([]), "l": np.array([]), "c": np.array([]), "v": np.array([])})
+                    eq_bundle = {
+                        "underlying": eq_tick,
+                        "name": b["name"],
+                        "inst": {
+                            "tradability": "online_24_7",
+                            "is_etf": eq_tick in universe.KNOWN_ETFS,
+                            "is_leveraged": eq_tick in universe.LEVERAGED_ETFS,
+                            "is_pre_ipo": False,
+                            "cohorts": universe.classify_cohort(eq_tick, eq_tick in universe.KNOWN_ETFS),
+                            "kraken_mid": b["tk"]["price"],
+                            "kraken_spread_pct": b["tk"]["spread_frac"] * 100.0,
+                            "kraken_vol_24h_usd": b["tk"]["volume_usd"],
+                        },
+                        "tech": scoring.compute_technicals(eq_ohlc, spy_closes) if len(eq_ohlc.get("c", [])) >= 5 else {"ok": False},
+                        "summary": b["equity_summary"],
+                        "financials": b["equity_financials"],
+                        "analysts": b["equity_analysts"],
+                        "_dip_bt": b["_eq_bt"],
+                        "news": b["news"],
+                    }
+                    eq_sc = scoring.score_ticker(eq_bundle, macro_data, pooled_eq_bt, earnings_cal=earnings_cal)
+                    b["equity_score"] = {
+                        "score": eq_sc["score"],
+                        "tier": eq_sc["tier"],
+                        "pillars": eq_sc["pillars"],
+                        "valuation_metrics": eq_sc["valuation_metrics"],
+                        "archetype": eq_sc["archetype"],
+                    }
+                    eq_cat = eq_sc["catalysts"]
 
-            b["catalysts"] = perp_scoring.detect_perp_catalysts(
-                inst_d,
-                b["news"],
-                cg=b.get("cg"),
-                dl=b.get("dl"),
-                equity_cat=eq_cat,
-                upcoming_earn=b.get("upcoming_earnings"),
-            )
-            scored = perp_scoring.score_and_plan_perp(
-                b, macro_data, mctx, pooled_crash_bt, pooled_setups, cal, rk, s, eurusd
-            )
-            b.update(scored)
-            self.tick("score")
+                b["catalysts"] = perp_scoring.detect_perp_catalysts(
+                    inst_d,
+                    b["news"],
+                    cg=b.get("cg"),
+                    dl=b.get("dl"),
+                    equity_cat=eq_cat,
+                    upcoming_earn=b.get("upcoming_earnings"),
+                )
+                scored = perp_scoring.score_and_plan_perp(
+                    b, macro_data, mctx, pooled_crash_bt, pooled_setups, cal, rk, s, eurusd
+                )
+                b.update(scored)
+                self.tick("score")
+            except Exception as exc:  # noqa: BLE001 - one odd contract must not cost the whole scan
+                log.exception("scoring %s failed; contract left out", b["symbol"])
+                broken.add(b["symbol"])
+                self.notes.append(f"{b['symbol']} left out: {exc}")
+        if len(broken) > len(bundles) // 4:
+            raise RuntimeError(f"scoring failed for {len(broken)} of {len(bundles)} contracts")
+        bundles = [b for b in bundles if b["symbol"] not in broken]
 
         self.stage("score", len(insts) * 2, "done")
 
@@ -737,6 +748,8 @@ class PerpCrashScanner:
                 for k, v in pooled_crash_bt.items()
             },
             "mkt_prior": mctx.get("mkt_prior", 0.0),
+            # False when Nasdaq is unreachable: no earnings calendar, so earnings risk is unknown.
+            "equity_feed_ok": bool(screener_map) and not self.f.host_down("api.nasdaq.com"),
             "macro": macro_public,
             "portfolio": portfolio,
             "ai": {

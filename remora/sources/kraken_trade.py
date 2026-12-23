@@ -1,4 +1,4 @@
-"""Kraken Futures (Derivatives) trade execution & risk impact engine.
+"""Kraken Futures order client, used only by the trading bot (remora/bot/broker.py).
 
 Strictly order-execution only (send/edit/cancel orders + contract leverage preferences).
 NEVER implements withdrawal, deposit, or transfer endpoints.
@@ -13,10 +13,7 @@ import time
 from typing import Any
 from urllib.parse import urlencode
 
-from .. import storage
-from ..config import Settings
 from ..net import FetchError, Fetcher
-from . import kraken as kraken_fut
 from . import kraken_account as ka
 
 log = logging.getLogger("remora.kraken_trade")
@@ -85,111 +82,6 @@ def encode_futures_params(params: dict[str, Any] | None) -> dict[str, str]:
     return out
 
 
-def validate_sl_tp(
-    side: str,
-    mark_price: float,
-    stop_loss: float | None,
-    take_profit: float | None,
-) -> None:
-    """Validate that SL and TP sit on valid sides of current market/mark price."""
-    if not mark_price or mark_price <= 0:
-        return
-    s = (side or "long").lower()
-    if s == "long":
-        if stop_loss is not None and stop_loss >= mark_price:
-            raise KrakenTradeError(
-                f"Stop-loss (${stop_loss:g}) for a LONG must be below current price (${mark_price:g})"
-            )
-        if take_profit is not None and take_profit <= mark_price:
-            raise KrakenTradeError(
-                f"Take-profit (${take_profit:g}) for a LONG must be above current price (${mark_price:g})"
-            )
-    else:
-        if stop_loss is not None and stop_loss <= mark_price:
-            raise KrakenTradeError(
-                f"Stop-loss (${stop_loss:g}) for a SHORT must be above current price (${mark_price:g})"
-            )
-        if take_profit is not None and take_profit >= mark_price:
-            raise KrakenTradeError(
-                f"Take-profit (${take_profit:g}) for a SHORT must be below current price (${mark_price:g})"
-            )
-
-
-def compute_order_impact(
-    *,
-    venue: str,
-    symbol: str,
-    side: str,
-    qty: float,
-    entry_price: float,
-    mark_price: float,
-    target_price: float | None,
-    stop_price: float | None,
-    margin_used_usd: float,
-    account_equity_usd: float,
-    eurusd: float,
-    fee_rate: float = 0.0,
-    is_inverse: bool = False,
-) -> dict[str, Any]:
-    """Calculate capital & percentage gain/loss for Take-Profit and Stop-Loss levels."""
-    s = (side or "long").lower()
-    sgn = 1.0 if s == "long" else -1.0
-    eurusd_v = eurusd if (eurusd and eurusd > 0) else 1.08
-    ref_entry = entry_price if (entry_price and entry_price > 0) else mark_price
-    denom_usd = margin_used_usd if (margin_used_usd and margin_used_usd > 0) else (
-        qty if is_inverse else max(1e-9, ref_entry * qty)
-    )
-    acct_denom = account_equity_usd if (account_equity_usd and account_equity_usd > 0) else denom_usd
-
-    def _side_calc(px: float | None, kind: str) -> dict[str, Any] | None:
-        if px is None or px <= 0 or qty <= 0:
-            return None
-        if is_inverse:
-            raw_entry = qty * (1.0 / ref_entry - 1.0 / px) * px * sgn if ref_entry > 0 else 0.0
-            raw_mark = qty * (1.0 / mark_price - 1.0 / px) * px * sgn if mark_price > 0 else 0.0
-            exit_notional = qty
-        else:
-            raw_entry = (px - ref_entry) * qty * sgn
-            raw_mark = (px - mark_price) * qty * sgn if mark_price > 0 else 0.0
-            exit_notional = px * qty
-        fee_usd = exit_notional * max(0.0, fee_rate)
-        net_entry_usd = raw_entry - fee_usd
-        net_mark_usd = raw_mark - fee_usd
-        dist_mark_pct = ((px / mark_price - 1.0) * 100.0 * sgn) if mark_price > 0 else 0.0
-        dist_entry_pct = ((px / ref_entry - 1.0) * 100.0 * sgn) if ref_entry > 0 else 0.0
-        roe_pct = (net_entry_usd / denom_usd * 100.0) if denom_usd > 0 else 0.0
-        acct_pct = (net_entry_usd / acct_denom * 100.0) if acct_denom > 0 else 0.0
-        return {
-            "price": px,
-            "dist_from_mark_pct": round(dist_mark_pct, 2),
-            "dist_from_entry_pct": round(dist_entry_pct, 2),
-            "pnl_from_entry_usd": round(net_entry_usd, 2),
-            "pnl_from_entry_eur": round(net_entry_usd / eurusd_v, 2),
-            "pnl_from_mark_usd": round(net_mark_usd, 2),
-            "pnl_from_mark_eur": round(net_mark_usd / eurusd_v, 2),
-            "roe_pct": round(roe_pct, 2),
-            "account_pct": round(acct_pct, 2),
-            "est_fee_eur": round(fee_usd / eurusd_v, 2),
-            "is_locked_profit": bool(kind == "stop_loss" and net_entry_usd > 0),
-        }
-
-    tp_info = _side_calc(target_price, "take_profit")
-    sl_info = _side_calc(stop_price, "stop_loss")
-    rr = None
-    if tp_info and sl_info and tp_info["pnl_from_mark_usd"] > 0 and sl_info["pnl_from_mark_usd"] < 0:
-        rr = round(tp_info["pnl_from_mark_usd"] / abs(sl_info["pnl_from_mark_usd"]), 2)
-
-    return {
-        "venue": venue,
-        "symbol": symbol,
-        "side": s,
-        "qty": qty,
-        "take_profit": tp_info,
-        "stop_loss": sl_info,
-        "rr_ratio": rr,
-    }
-
-
 # ---------- Kraken Futures Write Client ----------
 
 class KrakenFuturesTradeClient:
@@ -205,7 +97,10 @@ class KrakenFuturesTradeClient:
         method: str,
         endpoint_path: str,
         params: dict[str, Any] | None = None,
+        retry_network: bool = True,
     ) -> dict[str, Any]:
+        """retry_network=False for order placement: after a timeout the order may already be live,
+        and sending it again would double the position."""
         if not self.api_key or not self.api_secret:
             raise KrakenTradeError("Kraken Futures API key and secret are required")
 
@@ -238,7 +133,7 @@ class KrakenFuturesTradeClient:
                             f"Kraken Futures write permission error: {msg}",
                             permission_error=True,
                         ) from exc
-                    if attempt == 0:
+                    if attempt == 0 and retry_network:
                         await asyncio.sleep(0.35)
                         continue
                     raise KrakenTradeError(f"Kraken Futures order request failed: {msg}") from exc
@@ -264,9 +159,10 @@ class KrakenFuturesTradeClient:
         stop_price: float | None = None,
         reduce_only: bool = False,
         trigger_signal: str = "mark",
+        cli_ord_id: str | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """POST /derivatives/api/v3/sendorder."""
+        """POST /derivatives/api/v3/sendorder. Never re-sent after a network error."""
         if dry_run:
             return {
                 "status": "dry_run",
@@ -293,7 +189,10 @@ class KrakenFuturesTradeClient:
             params["stopPrice"] = stop_price
             params["triggerSignal"] = trigger_signal or "mark"
 
-        js = await self._request_private("POST", "/derivatives/api/v3/sendorder", params)
+        if cli_ord_id:
+            params["cliOrdId"] = cli_ord_id
+
+        js = await self._request_private("POST", "/derivatives/api/v3/sendorder", params, retry_network=False)
         st = js.get("sendStatus") or {}
         ord_status = str(st.get("status") or "")
         if ord_status not in ("placed", "partiallyFilled", "filled", "untouched"):
@@ -361,296 +260,3 @@ class KrakenFuturesTradeClient:
             return {"status": "dry_run", "symbol": symbol, "maxLeverage": max_leverage, "marginMode": margin_mode}
         params = {"symbol": symbol, "maxLeverage": round(float(max_leverage), 2), "marginMode": margin_mode}
         return await self._request_private("PUT", "/derivatives/api/v3/leveragepreferences", params)
-
-
-async def _get_perp_spec(f: Fetcher, symbol: str, region: str) -> tuple[float, float]:
-    """Return (tick_size, min_qty) for a Kraken perpetual symbol."""
-    try:
-        insts, _ = await kraken_fut.get_perpetuals(f, region)
-    except Exception:  # noqa: BLE001
-        return 0.01, 0.0001
-    sym_u = symbol.upper()
-    for i in insts:
-        if i.symbol.upper() == sym_u:
-            return float(i.tick_size or 0.01), float(i.min_qty or 0.0001)
-    return 0.01, 0.0001
-
-
-async def execute_deriv_protect(
-    f: Fetcher,
-    creds: dict[str, str | None],
-    settings: Settings,
-    *,
-    symbol: str,
-    side: str,
-    size: float,
-    mark_price: float,
-    stop_loss: float | None = None,
-    take_profit: float | None = None,
-    portion_pct: float = 100.0,
-    trigger_signal: str = "mark",
-    limit_offset_pct: float | None = None,
-    replace_existing: bool = True,
-    existing_orders: list[dict[str, Any]] | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Place reduceOnly SL and/or TP orders on Kraken Futures, cancelling old ones ONLY after success."""
-    if stop_loss is None and take_profit is None:
-        raise KrakenTradeError("Specify a stop-loss price, a take-profit price, or both")
-
-    tick, min_qty = await _get_perp_spec(f, symbol, settings.region)
-    qty = round_qty(size * max(1.0, min(100.0, portion_pct)) / 100.0, min_qty)
-    sl_px = round_tick(stop_loss, tick) if stop_loss is not None else None
-    tp_px = round_tick(take_profit, tick) if take_profit is not None else None
-    validate_sl_tp(side, mark_price, sl_px, tp_px)
-
-    client = KrakenFuturesTradeClient(f, creds.get("futures_key") or "", creds.get("futures_secret") or "")
-    close_side = "sell" if (side or "long").lower() == "long" else "buy"
-    placed: list[dict[str, Any]] = []
-
-    if sl_px is not None:
-        lmt = None
-        if limit_offset_pct and limit_offset_pct > 0:
-            sgn = -1 if close_side == "sell" else 1
-            lmt = round_tick(sl_px * (1.0 + sgn * limit_offset_pct / 100.0), tick)
-        res_sl = await client.send_order(
-            symbol=symbol,
-            side=close_side,
-            order_type="stp",
-            size=qty,
-            stop_price=sl_px,
-            limit_price=lmt,
-            reduce_only=True,
-            trigger_signal=trigger_signal,
-            dry_run=dry_run,
-        )
-        placed.append({"kind": "stop_loss", **res_sl})
-        storage.log_order(
-            venue="derivatives", symbol=symbol, action="set_stop_loss", side=close_side,
-            order_type="stp", size=qty, price=lmt, stop_price=sl_px,
-            status=res_sl["status"], order_id=res_sl.get("order_id"), dry_run=dry_run,
-            detail=f"SL @ {sl_px} ({trigger_signal})",
-        )
-
-    if tp_px is not None:
-        res_tp = await client.send_order(
-            symbol=symbol,
-            side=close_side,
-            order_type="take_profit",
-            size=qty,
-            stop_price=tp_px,
-            limit_price=None,
-            reduce_only=True,
-            trigger_signal=trigger_signal,
-            dry_run=dry_run,
-        )
-        placed.append({"kind": "take_profit", **res_tp})
-        storage.log_order(
-            venue="derivatives", symbol=symbol, action="set_take_profit", side=close_side,
-            order_type="take_profit", size=qty, price=None, stop_price=tp_px,
-            status=res_tp["status"], order_id=res_tp.get("order_id"), dry_run=dry_run,
-            detail=f"TP @ {tp_px} ({trigger_signal})",
-        )
-
-    # Cancel superseded protective orders ONLY after new orders succeeded
-    cancelled: list[dict[str, Any]] = []
-    if replace_existing and existing_orders and placed:
-        want_sl = sl_px is not None
-        want_tp = tp_px is not None
-        for ord_o in existing_orders:
-            oid = ord_o.get("order_id")
-            if not oid or ord_o.get("side") != close_side:
-                continue
-            otype = (ord_o.get("order_type") or "").lower()
-            is_sl = otype in ("stp", "stop", "stop_loss", "trailing_stop") or (
-                ord_o.get("reduce_only") and ((close_side == "sell" and (ord_o.get("stop_price") or 0) < mark_price) or (close_side == "buy" and (ord_o.get("stop_price") or 0) > mark_price))
-            )
-            is_tp = otype == "take_profit" or (
-                ord_o.get("reduce_only") and not is_sl
-            )
-            if (want_sl and is_sl) or (want_tp and is_tp):
-                try:
-                    c_res = await client.cancel_order(str(oid), dry_run=dry_run)
-                    cancelled.append(c_res)
-                    storage.log_order(
-                        venue="derivatives", symbol=symbol, action="cancel_replaced", side=close_side,
-                        order_type=otype or "order", size=ord_o.get("unfilled_size") or 0,
-                        price=ord_o.get("limit_price"), stop_price=ord_o.get("stop_price"),
-                        status=c_res["status"], order_id=str(oid), dry_run=dry_run,
-                    )
-                except KrakenTradeError:
-                    pass
-
-    return {"ok": True, "dry_run": dry_run, "orders": placed, "cancelled": cancelled}
-
-
-async def execute_deriv_close(
-    f: Fetcher,
-    creds: dict[str, str | None],
-    settings: Settings,
-    *,
-    symbol: str,
-    side: str,
-    size: float,
-    portion_pct: float = 100.0,
-    order_type: str = "mkt",
-    limit_price: float | None = None,
-    flip: bool = False,
-    flip_size: float | None = None,
-    flip_stop: float | None = None,
-    flip_target: float | None = None,
-    flip_leverage: float | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Close or partially reduce an open Kraken Futures position (and optionally flip)."""
-    tick, min_qty = await _get_perp_spec(f, symbol, settings.region)
-    qty = round_qty(size * max(1.0, min(100.0, portion_pct)) / 100.0, min_qty)
-    close_side = "sell" if (side or "long").lower() == "long" else "buy"
-    lmt = round_tick(limit_price, tick) if (order_type == "lmt" and limit_price) else None
-    if order_type == "lmt" and not lmt:
-        raise KrakenTradeError("Limit price is required for a limit close order")
-
-    client = KrakenFuturesTradeClient(f, creds.get("futures_key") or "", creds.get("futures_secret") or "")
-    res = await client.send_order(
-        symbol=symbol,
-        side=close_side,
-        order_type=order_type,
-        size=qty,
-        limit_price=lmt,
-        reduce_only=True,
-        dry_run=dry_run,
-    )
-    storage.log_order(
-        venue="derivatives", symbol=symbol, action="close_partial" if portion_pct < 99.9 else "close",
-        side=close_side, order_type=order_type, size=qty, price=lmt, stop_price=None,
-        status=res["status"], order_id=res.get("order_id"), dry_run=dry_run,
-        detail=f"Close {portion_pct:.0f}% ({qty} qty)",
-    )
-    orders = [{"kind": "close", **res}]
-
-    if flip and portion_pct >= 99.9:
-        opp_side = "short" if (side or "long").lower() == "long" else "long"
-        f_qty = flip_size or qty
-        open_res = await execute_deriv_open(
-            f, creds, settings,
-            symbol=symbol,
-            side=opp_side,
-            size=f_qty,
-            order_type="mkt",
-            leverage=flip_leverage,
-            stop_loss=flip_stop,
-            take_profit=flip_target,
-            dry_run=dry_run,
-        )
-        orders.extend(open_res["orders"])
-
-    return {"ok": True, "dry_run": dry_run, "orders": orders}
-
-
-async def execute_deriv_open(
-    f: Fetcher,
-    creds: dict[str, str | None],
-    settings: Settings,
-    *,
-    symbol: str,
-    side: str,
-    size: float,
-    order_type: str = "mkt",
-    limit_price: float | None = None,
-    leverage: float | None = None,
-    margin_mode: str = "isolated",
-    stop_loss: float | None = None,
-    take_profit: float | None = None,
-    trigger_signal: str = "mark",
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Open a new Kraken Futures position with optional leverage cap + SL/TP protection."""
-    tick, min_qty = await _get_perp_spec(f, symbol, settings.region)
-    qty = round_qty(size, min_qty)
-    ord_side = "buy" if (side or "long").lower() == "long" else "sell"
-    lmt = round_tick(limit_price, tick) if (order_type == "lmt" and limit_price) else None
-    if order_type == "lmt" and not lmt:
-        raise KrakenTradeError("Limit price is required for limit entry")
-
-    client = KrakenFuturesTradeClient(f, creds.get("futures_key") or "", creds.get("futures_secret") or "")
-    if leverage is not None and leverage >= 1.0:
-        try:
-            await client.set_leverage_preference(symbol, leverage, margin_mode=margin_mode, dry_run=dry_run)
-        except KrakenTradeError:
-            pass  # best-effort; some accounts enforce contract-level margin
-
-    orders: list[dict[str, Any]] = []
-    entry_res = await client.send_order(
-        symbol=symbol,
-        side=ord_side,
-        order_type=order_type,
-        size=qty,
-        limit_price=lmt,
-        reduce_only=False,
-        dry_run=dry_run,
-    )
-    orders.append({"kind": "entry", **entry_res})
-    storage.log_order(
-        venue="derivatives", symbol=symbol, action="open_position", side=ord_side,
-        order_type=order_type, size=qty, price=lmt, stop_price=None,
-        status=entry_res["status"], order_id=entry_res.get("order_id"), dry_run=dry_run,
-        detail=f"{side.upper()} {qty} @ {lmt or 'MKT'}",
-    )
-
-    if stop_loss is not None or take_profit is not None:
-        ref_px = lmt or 0.0
-        if ref_px <= 0:
-            tks = await kraken_fut.get_tickers(f)
-            tk = tks.get(symbol.upper()) or {}
-            ref_px = float(tk.get("markPrice") or tk.get("last") or 0.0)
-        prot = await execute_deriv_protect(
-            f, creds, settings,
-            symbol=symbol,
-            side=side,
-            size=qty,
-            mark_price=ref_px,
-            stop_loss=stop_loss,
-            take_profit=take_profit,
-            trigger_signal=trigger_signal,
-            replace_existing=False,
-            dry_run=dry_run,
-        )
-        orders.extend(prot["orders"])
-
-    return {"ok": True, "dry_run": dry_run, "orders": orders}
-
-
-async def execute_swap(
-    f: Fetcher,
-    creds: dict[str, str | None],
-    settings: Settings,
-    *,
-    close_spec: dict[str, Any],
-    open_spec: dict[str, Any],
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Close a weak perp position and immediately open its Perpetuals-scan replacement."""
-    c_res = await execute_deriv_close(
-        f, creds, settings,
-        symbol=close_spec["symbol"],
-        side=close_spec["side"],
-        size=float(close_spec["size"]),
-        portion_pct=float(close_spec.get("portion_pct", 100.0)),
-        order_type=close_spec.get("order_type", "mkt"),
-        limit_price=close_spec.get("limit_price"),
-        dry_run=dry_run,
-    )
-    o_res = await execute_deriv_open(
-        f, creds, settings,
-        symbol=open_spec["symbol"],
-        side=open_spec["side"],
-        size=float(open_spec["size"]),
-        order_type=open_spec.get("order_type", "mkt"),
-        limit_price=open_spec.get("limit_price"),
-        leverage=open_spec.get("leverage"),
-        margin_mode=open_spec.get("margin_mode", "isolated"),
-        stop_loss=open_spec.get("stop_loss"),
-        take_profit=open_spec.get("take_profit"),
-        dry_run=dry_run,
-    )
-    return {"ok": True, "dry_run": dry_run, "close": c_res, "open": o_res}

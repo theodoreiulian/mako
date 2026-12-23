@@ -1,0 +1,8 @@
+[Unit]
+Description=Remora weekly review by Claude Code
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/remora/bin/weekly-review
+TimeoutStartSec=4h

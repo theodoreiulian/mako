@@ -37,6 +37,11 @@ HOST_LIMITS = {
     "api.typesafe.ai": 16,
 }
 DEFAULT_HOST_LIMIT = 4
+# A host that times out this many times in a row (e.g. Nasdaq blocking a datacenter IP) is
+# skipped for the rest of the Fetcher's life, so one dead source cannot stall a whole scan.
+# Kraken is never skipped.
+HOST_DOWN_AFTER = 4
+NEVER_SKIP = {"futures.kraken.com", "api.kraken.com"}
 
 
 class FetchError(Exception):
@@ -54,6 +59,7 @@ class RateLimited(FetchError):
 
 class Fetcher:
     def __init__(self, timeout: float = 20.0):
+        self.timeout = timeout
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=10.0),
             follow_redirects=True,
@@ -63,10 +69,14 @@ class Fetcher:
         self._sems: dict[str, asyncio.Semaphore] = {}
         self._cache: dict[str, tuple[float, Any]] = {}
         self._cooldown: dict[str, float] = {}
+        self._timeouts: dict[str, int] = {}
         self.stats = {"requests": 0, "errors": 0, "cache_hits": 0}
 
     async def close(self) -> None:
         await self.client.aclose()
+
+    def host_down(self, host: str) -> bool:
+        return host not in NEVER_SKIP and self._timeouts.get(host, 0) >= HOST_DOWN_AFTER
 
     def _sem(self, host: str) -> asyncio.Semaphore:
         if host not in self._sems:
@@ -98,13 +108,18 @@ class Fetcher:
         host = urlparse(url).netloc
         last_exc: Exception | None = None
         for attempt in range(retries + 1):
+            if self.host_down(host):
+                raise FetchError(f"{host} is unreachable (skipped after repeated timeouts)")
             wait = self._cooldown.get(host, 0) - time.time()
             if wait > 0:
                 await asyncio.sleep(min(wait, 30))
             async with self._sem(host):
+                if self.host_down(host):  # it may have gone down while this request was queued
+                    raise FetchError(f"{host} is unreachable (skipped after repeated timeouts)")
                 try:
                     self.stats["requests"] += 1
-                    resp = await self.client.request(
+                    # httpx timeouts are per read; the outer one also ends a response that trickles in.
+                    resp = await asyncio.wait_for(self.client.request(
                         method,
                         url,
                         params=params,
@@ -112,11 +127,13 @@ class Fetcher:
                         content=content,
                         headers=headers,
                         timeout=timeout if timeout else httpx.USE_CLIENT_DEFAULT,
-                    )
-                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    ), timeout=3 * (timeout or self.timeout))
+                except (httpx.TimeoutException, httpx.TransportError, asyncio.TimeoutError) as exc:
                     last_exc = exc
+                    self._timeouts[host] = self._timeouts.get(host, 0) + 1
                     await asyncio.sleep(0.6 * (2**attempt) + random.random() * 0.3)
                     continue
+            self._timeouts[host] = 0
             if resp.status_code == 429 and not retry_429:
                 ra = resp.headers.get("retry-after")
                 raise RateLimited(host, resp.text, float(ra) if ra and ra.replace(".", "").isdigit() else None)

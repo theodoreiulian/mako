@@ -1,873 +1,276 @@
-// Remora UI: Portfolio Manager (default), Sunday trades, and the Perpetuals scan. Vanilla ES module, no build step.
-import { icon } from "/static/icons.js";
+// Remora dashboard: monitors the trading bot. Vanilla ES module, no build step.
 import { helpBtn, initHelpSystem, registerHelpTerms } from "/static/help.js";
-import {
-  initCrash,
-  onCrashSettingsUpdated,
-  onCrashViewShown,
-  openCrashResearch,
-  setCrashHandlers,
-  setPortfolioData,
-  triggerCrashScanFromExternal,
-} from "/static/crash.js";
-import {
-  applyLivePortfolioData,
-  getPortfolioState,
-  initPortfolio,
-  jumpToPortfolioPosition,
-  onCrashScanCompleted,
-  onPortfolioSettingsUpdated,
-  onPortfolioViewShown,
-  renderKrakenKeysControls,
-} from "/static/portfolio.js";
-import { openTradeModal, quickExecute } from "/static/trade_modal.js";
+import { dayBars, equityChart, priceTrack, rBars } from "/static/charts.js";
+import { ago, cls, esc, eur, inTime, pct, px, qty, R, signedEur, title, until, when } from "/static/format.js";
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-
-const state = {
-  settings: null,
-  weekend: null,
-  wkTimer: null,
-  activeView: "portfolio",
-  wkTableFilter: "all",
-  wkShowAllDrift: false,
-  wkFlashSym: null,
-};
+const VIEWS = ["overview", "trades", "signals", "reviews"];
+const S = { view: "overview", state: null, equity: null, range: "7d", trades: null, signals: null, scanId: null, reviews: null, open: new Set(), detail: {}, source: "all", feed: "all" };
 
 registerHelpTerms({
-  wk_strategy: {
-    title: "Sunday Reversal Strategy",
-    body: "Stock & index perpetuals trade 24/7 while Wall Street is closed. Thin weekend flow often pushes prices >1% away from Friday's close; when US futures and NYSE reopen, they tend to snap back.",
-    tip: "Rule: Fade moves >1% on Sunday, set a wide 3× safety stop, and close 1 hour after Monday's market open.",
-  },
-  wk_timeline: {
-    title: "Weekend Timing Window",
-    body: "Entry opens Sunday afternoon, but backtests found the Sweet Spot (last ~2 hours before Cutoff) performs best. Never open new trades after Cutoff because US futures start repricing.",
-    tip: "All positions close 1h after Monday's Wall Street open regardless of P&L.",
-  },
-  wk_book: {
-    title: "Book Risk & Reward",
-    body: "Compares total upside if every trade snaps back to Friday's close, realistic Expected Value (EV), and worst-case loss if all stops trigger simultaneously.",
-    tip: "Remora caps combined stop-losses at 30% of your capital.",
-  },
-  wk_evidence: {
-    title: "1-Year Backtest Evidence",
-    body: "Historical replay after 0.45% trading fees: tracks win rate, average net return per trade, and worst single trade across market regimes.",
-    tip: "Aug–Nov drove most gains while earlier months averaged near break-even — start with small sizes.",
-  },
-  wk_drift: {
-    title: "Weekend Drift Scanner (±1% Rule)",
-    body: "Measures how far each stock or index perpetual moved since Friday's 16:00 ET close. Moves inside the shaded ±1% center band are ignored as noise.",
-    tip: "Moved UP (>+1%) = SHORT to fade back down. Moved DOWN (<−1%) = LONG to fade back up.",
-  },
-  wk_snapback: {
-    title: "Snapback Price Map",
-    body: "Shows the gap between Friday's Close and Today's price (green snapback direction), alongside your 3× safety Stop-Loss (red risk zone).",
-    tip: "No Take-Profit order is placed — profits can run past Friday's close until Monday's timed exit.",
-  },
-  wk_margin: {
-    title: "Margin & Position Size",
-    body: "Margin is your cash locked per trade. Position size equals Margin × Leverage.",
-    tip: "Sized automatically so even hitting the 3× stop respects your risk limit.",
-  },
-  wk_reverts: {
-    title: "If It Reverts",
-    body: "Estimated euro profit (after trading fees) if price returns strictly to Friday's closing level.",
-  },
-  wk_ev: {
-    title: "Expected Value (EV)",
-    body: "Conservative average euro return per trade based on historical win rate and costs.",
-  },
-  wk_stop_loss: {
-    title: "Loss @ 3× Stop",
-    body: "Wide disaster Stop-Loss placed at 3× the weekend move so normal Sunday volatility does not shake you out early.",
-    tip: "Shows the exact euro loss if that stop triggers.",
-  },
+  equity: { title: "Equity", body: "Everything in your Kraken Futures account, including the unrealized result of open positions. Results below it ignore deposits and withdrawals." },
+  risk: { title: "Risk in use", body: "Margin is the cash locked behind open positions. Open risk is what the account would lose from here if every stop-loss were hit at once.", tip: "The bot opens nothing that would push either bar past its limit." },
+  drawdown: { title: "Drawdown", body: "How far the account is below its highest point, not counting withdrawals. At the limit the bot stops opening trades until you press Resume." },
+  r: { title: "R-multiple", body: "Result divided by the amount risked at the stop. +2R made twice the risk; −1R is a full stop-loss." },
+  track: { title: "Price track", body: "From the stop-loss (left) to the target (right). The tick is your entry, the dot is the current price. Sunday trades have no target; they close at a fixed time." },
+  shadow: { title: "Every signal, followed", body: "The scanner's signals are all tracked to their outcome on real prices, whether or not the bot traded them. With a small account this is the main evidence the weekly review learns from." },
+  source: { title: "Weekly, Sunday, adopted", body: "Weekly trades come from the daily scan and always have priority. Sunday trades fade weekend moves on stock perps using leftover margin. Adopted positions were opened outside the bot." },
 });
 
-// ---------- formatting ----------
-function fmtPx(x) {
-  if (x == null || isNaN(x)) return "–";
-  const a = Math.abs(x);
-  const d = a >= 1000 ? 1 : a >= 100 ? 2 : a >= 1 ? 3 : a >= 0.01 ? 5 : 8;
-  return Number(x).toLocaleString("en-US", { minimumFractionDigits: Math.min(d, 2), maximumFractionDigits: d });
-}
-const fmtPct = (x, d = 1, sign = false) => (x == null || isNaN(x) ? "–" : `${sign && x > 0 ? "+" : ""}${Number(x).toFixed(d)}%`);
-const fmtEur = (x, d = 2) => (x == null || isNaN(x) ? "–" : `${x < 0 ? "−" : ""}${Math.abs(x).toFixed(d)} €`);
-const cls = (x) => (x > 0 ? "up" : x < 0 ? "down" : "");
-const fmtSignedEur = (x) => (x == null || isNaN(x) ? "–" : `${x > 0 ? "+" : x < 0 ? "−" : ""}${Math.abs(x).toFixed(2)} €`);
-
-// ---------- API ----------
-async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+// ---------- data ----------
+async function api(path, opts) {
+  const r = await fetch(path, opts);
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
   return r.json();
 }
-
-// ---------- view switching ----------
-const VIEW_TITLES = {
-  portfolio: "Remora · Portfolio manager",
-  weekend: "Remora · Sunday trades",
-  crash: "Remora · Perpetuals",
+const control = async (action) => {
+  try {
+    await api("/api/control", { method: "POST", headers: { "Content-Type": "application/json", "X-Remora": "1" }, body: JSON.stringify({ action }) });
+  } catch (e) { fail(`Could not send the request: ${e.message}`); }
+  await refreshState();
 };
 
-function switchView(v) {
-  state.activeView = v;
-  $$(".view").forEach((b) => {
-    const on = b.dataset.view === v;
-    b.classList.toggle("on", on);
-    b.setAttribute("aria-selected", String(on));
-  });
-  $("#portfolioView").hidden = v !== "portfolio";
-  $("#weekendView").hidden = v !== "weekend";
-  $("#crashView").hidden = v !== "crash";
-  document.title = VIEW_TITLES[v] || "Remora";
-  if (v === "portfolio") onPortfolioViewShown();
-  else if (v === "weekend") renderWeekend();
-  else if (v === "crash") onCrashViewShown();
+// Replace a section's HTML only when it changed, so hover and focus survive polling.
+const last = new Map();
+function put(el, html) {
+  if (last.get(el) === html) return false;
+  last.set(el, html);
+  el.innerHTML = html;
+  return true;
 }
+const empty = (h, p) => `<div class="empty"><h3>${esc(h)}</h3><p>${esc(p)}</p></div>`;
+const side = (s) => `<span class="side ${s === "long" || s === "short" ? s : "none"}">${esc(s || "none")}</span>`;
+const tag = (t) => `<span class="tag ${esc(t)}">${esc(title(t))}</span>`;
+const stat = (k, v, s = "", help = "") => `<div class="stat"><div class="k">${k}${help ? helpBtn(help) : ""}</div><div class="v">${v}</div>${s ? `<div class="s">${s}</div>` : ""}</div>`;
+const chips = (name, opts, cur) => `<div class="chips" data-chips="${name}">${opts.map(([v, l]) => `<button type="button" data-v="${v}" aria-pressed="${v === cur}">${l}</button>`).join("")}</div>`;
 
-function updateHeaderPortfolioPill(pf) {
-  const pill = $("#headerPfPill");
-  if (!pill) return;
-  if (!pf || !pf.connected) {
-    pill.hidden = true;
-    return;
-  }
-  const c = pf.combined || {};
-  const pnl = c.total_unrealized_pnl_eur;
-  const hStatus = c.overall_health_status || "healthy";
-  pill.hidden = false;
-  pill.innerHTML = `<span class="pf-dot ${esc(hStatus)}"></span><span>Kraken <b>${fmtEur(c.total_value_eur, 0)}</b></span><span class="${cls(pnl)}">${fmtSignedEur(pnl)}</span><span class="muted">${c.overall_health_score ?? "–"}/100</span>`;
-}
-
-// ---------- settings ----------
-const SETTINGS_FORM = [
-  ["Money", [
-    ["capital_eur", "Capital (€)", "number"], ["margin_min_eur", "Min margin per trade (€)", "number"], ["margin_max_eur", "Max margin per trade (€)", "number"],
-    ["leverage_min", "Min leverage", "number"], ["leverage_max", "Max leverage", "number"],
-    ["max_positions", "Max open positions", "number", "Used by the Perpetuals book"],
-    ["risk_profile", "Risk profile", ["conservative", "balanced", "growth"], "growth = ¼ Kelly, ≤3% of capital lost per stop"],
-    ["max_portfolio_margin_pct", "Max share of capital as margin", "number"],
-  ]],
-  ["Trading Execution", [
-    ["trading_dry_run", "Dry-Run / Paper mode", "checkbox", "Simulate order placements locally without sending live Kraken orders"],
-  ]],
-  ["Kraken", [
-    ["region", "Platform", ["eu", "intl"], "eu = Kraken EU (MiFID) contracts and 10x retail cap"],
-    ["taker_fee", "Taker fee", "number"],
-  ]],
-];
-
-function ensureDrawerKrakenSlot() {
-  let slot = $("#drawerKrakenSlot");
-  if (!slot) {
-    slot = document.createElement("div");
-    slot.id = "drawerKrakenSlot";
-    slot.className = "drawer-kraken";
-    $("#drawer").appendChild(slot);
-  }
-  return slot;
-}
-
-function renderSettings() {
-  const s = state.settings || {};
-  $("#settingsForm").innerHTML = SETTINGS_FORM.map(([legend, fields]) => `<fieldset><legend>${legend}</legend>${fields.map(([key, label, type, hint]) => {
-    let input;
-    if (Array.isArray(type)) {
-      input = `<select name="${key}">${type.map((o) => `<option ${s[key] === o ? "selected" : ""}>${o}</option>`).join("")}</select>`;
-    } else if (type === "checkbox") {
-      input = `<input type="checkbox" name="${key}" ${s[key] ? "checked" : ""}/>`;
-    } else {
-      input = `<input type="${type}" name="${key}" value="${esc(s[key])}" step="any"/>`;
-    }
-    return `<label><span>${label}${hint ? `<small>${esc(hint)}</small>` : ""}</span>${input}</label>`;
-  }).join("")}</fieldset>`).join("") + `<button class="save" type="submit">Save settings</button>`;
-
-  const slot = ensureDrawerKrakenSlot();
-  slot.innerHTML = `<div class="drawer-k-head"><h3>Kraken Futures API</h3><button type="button" class="mini-btn" id="drawerSyncCapBtn">Sync Capital from Kraken</button></div><div id="drawerKrakenKeys"></div>`;
-  renderKrakenKeysControls($("#drawerKrakenKeys"), {
-    compact: true,
-    onChanged: () => renderSettings(),
-  });
-  $("#drawerSyncCapBtn")?.addEventListener("click", async () => {
-    const res = await api("/api/portfolio/sync-capital", { method: "POST" }).catch(() => null);
-    if (res?.settings) {
-      state.settings = res.settings;
-      onCrashSettingsUpdated(state.settings);
-      onPortfolioSettingsUpdated(state.settings);
-      renderSettings();
-    }
-  });
-}
-
-function openDrawer(on) {
-  $("#drawer").classList.toggle("open", on);
-  $("#drawer").setAttribute("aria-hidden", String(!on));
-  $("#scrim").hidden = !on;
-  if (on) renderSettings();
-}
-
-// ---------- Sunday trades (weekend reversal) ----------
-const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone;
-const fmtWhen = (ts, withDay = true) => new Date(ts * 1000).toLocaleString([], { ...(withDay ? { weekday: "short", day: "numeric", month: "short" } : {}), hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-function fmtIn(sec) {
-  if (sec <= 0) return "now";
-  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
-  return d ? `${d}d ${h}h` : h ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`;
-}
-
-const WK_STATUS_META = {
-  weekday: { pill: "Weekday Preview", cls: "weekday", cdLbl: "Window opens in" },
-  waiting: { pill: "Weekend Waiting", cls: "weekday", cdLbl: "Window opens in" },
-  open: { pill: "Window Open", cls: "open", cdLbl: "Window closes in" },
-  hold: { pill: "Hold Until Monday", cls: "hold", cdLbl: "Close everything in" },
-  holiday: { pill: "US Holiday · No Trade", cls: "holiday", cdLbl: "Next check" },
+// ---------- header ----------
+const STATUS = {
+  running: ["ok", "Trading"], paused: ["warn", "Paused"], halted: ["bad", "Halted"], closing: ["warn", "Closing all"],
+  offline: ["bad", "Bot offline"], never_started: ["idle", "Not started"], unreachable: ["bad", "Dashboard offline"],
 };
+let failure = "";
+function fail(msg) { failure = msg; renderHeader(); }
 
-function renderWkTimelineSvg(S, now) {
-  const W = 900;
-  const H = 64;
-  const padX = 56;
-  const trackW = W - padX * 2;
-  const y = 26;
-  const nodes = [
-    { fr: 0.0, ts: S.fri_close, lbl: "Fri Close", sub: fmtWhen(S.fri_close), key: false },
-    { fr: 0.36, ts: S.window_open, lbl: "Opens", sub: fmtWhen(S.window_open), key: false },
-    { fr: 0.58, ts: S.best_from, lbl: "Sweet Spot", sub: fmtTime(S.best_from), key: true },
-    { fr: 0.72, ts: S.window_close, lbl: "Cutoff", sub: fmtTime(S.window_close), key: false },
-    { fr: 1.0, ts: S.exit, lbl: "Exit All", sub: fmtWhen(S.exit), key: true },
-  ];
+function renderHeader() {
+  const s = S.state, key = failure && !s ? "unreachable" : s?.status || "never_started";
+  const [tone, label] = STATUS[key];
+  put($("#statusPill"), `<i class="dot ${tone}"></i><b>${label}</b>${s?.mode ? `<span class="mode ${s.mode}">${s.mode === "live" ? "Live account" : "Simulated account"}</span>` : ""}${s?.cycle_age_s != null ? `<span class="muted">checked ${ago(s.cycle_age_s)}</span>` : ""}`);
+  const up = s && !["never_started"].includes(s.status);
+  const paused = s?.status === "paused" || s?.status === "halted";
+  $("#pauseBtn").hidden = $("#closeAllBtn").hidden = !up;
+  $("#pauseBtn").textContent = paused ? "Resume" : "Pause";
+  $("#pauseBtn").title = paused ? "Let the bot open trades again" : "Stop opening trades; open positions stay managed";
+  $("#closeAllBtn").disabled = !s?.positions?.length || s.status === "closing";
+  const msg = failure || {
+    halted: `The bot stopped opening trades: ${s?.status_reason}. Open positions keep their stops and exits. Press Resume to continue.`,
+    paused: `No new trades: ${s?.status_reason}. Open positions are still managed.`,
+    offline: `The bot has not checked the account for ${ago(s?.cycle_age_s || 0, true)}. Stops and targets still rest at Kraken; timed exits will be late.`,
+    never_started: "The bot has not run on this machine yet. Start it with: python -m remora.bot run",
+  }[s?.status] || "";
+  $("#alert").hidden = !msg;
+  $("#alert").className = `alert ${failure || ["offline", "halted"].includes(s?.status) ? "bad" : "warn"}`;
+  $("#alert").textContent = msg;
+  document.title = s?.account?.equity_eur ? `${eur(s.account.equity_eur)} · Remora` : "Remora";
+}
 
-  let nowFrac = 0;
-  if (now > S.fri_close) {
-    nowFrac = 1.0;
-    for (let i = 0; i < nodes.length - 1; i++) {
-      const a = nodes[i];
-      const b = nodes[i + 1];
-      if (now <= b.ts) {
-        const seg = Math.max(1, b.ts - a.ts);
-        nowFrac = a.fr + ((now - a.ts) / seg) * (b.fr - a.fr);
-        break;
-      }
-    }
+// ---------- overview ----------
+function meter(label, used, limit, base) {
+  const f = base ? used / base : 0, over = f > limit * 1.001;
+  return `<div class="meter"><div class="m-top"><span>${label}</span><b>${eur(used)}</b><span class="muted">${pct(f)} of ${pct(limit)} max</span></div>
+    <div class="m-track" role="img" aria-label="${label}: ${pct(f)}, limit ${pct(limit)}"><i class="${over ? "over" : ""}" style="width:${Math.min(100, (f / limit) * 100)}%"></i></div></div>`;
+}
+
+function scheduleCard(s) {
+  const c = s.schedule, sun = c.sunday, rows = [];
+  rows.push([c.weekly_scan, s.scan?.kind === "weekly" ? "Weekly scan running now" : "Weekly scan",
+    c.entry_weekdays.includes(new Date(c.weekly_scan * 1000).getUTCDay() === 0 ? 6 : new Date(c.weekly_scan * 1000).getUTCDay() - 1) ? "may open trades" : "manages open trades only"]);
+  rows.push([c.sunday_entry > s.now ? c.sunday_entry : sun.exit, c.sunday_entry > s.now ? "Sunday trades open" : "Sunday trades close", sun.skipped_holidays && c.sunday_entry > s.now ? `${sun.skipped_holidays} US holiday weekend${sun.skipped_holidays > 1 ? "s" : ""} skipped` : ""]);
+  rows.push([c.review, "Weekly review", "Claude Code"]);
+  rows.sort((a, b) => a[0] - b[0]);
+  return `<ol class="sched">${rows.map(([t, l, n]) => `<li><span class="in">${until(t - s.now)}</span><span><b>${l}</b>${n ? `<small>${n}</small>` : ""}</span><time>${when(t)}</time></li>`).join("")}</ol>`;
+}
+
+function positionRow(p, now) {
+  const gain = p.upnl_eur, left = p.deadline_ts ? p.deadline_ts - now : null;
+  return `<tr>
+    <th scope="row"><div class="sym"><b>${esc(p.display)}</b>${side(p.side)}<span class="muted">${qty(p.leverage)}x</span></div><small>${tag(p.source)}</small></th>
+    <td class="num">${eur(p.notional_eur)}<small>${eur(p.margin_eur)} margin</small></td>
+    <td class="num"><b class="${cls(gain)}">${signedEur(gain)}</b><small>${p.risk_eur ? R(gain / p.risk_eur) : "–"}</small></td>
+    <td class="track-cell">${priceTrack(p)}</td>
+    <td class="num">${px(p.entry_px)}<small>now ${px(p.mark_px)}</small></td>
+    <td class="num">${p.status === "closing" ? "closing" : p.status === "opening" ? "opening" : left == null ? "–" : until(left)}<small>${p.deadline_ts ? when(p.deadline_ts) : ""}</small></td>
+    <td>${p.stop_on_exchange ? `<span class="ok-t">Resting at Kraken</span>` : `<span class="bad-t">Missing, being placed</span>`}</td>
+  </tr>`;
+}
+
+function renderOverview() {
+  const s = S.state, el = $("#view-overview");
+  if (!s) return;
+  if (!$(".cards", el)) {
+    el.innerHTML = `<div class="cards"><article class="card" data-p="equity"></article><article class="card" data-p="week"></article><article class="card" data-p="risk"></article><article class="card" data-p="sched"></article></div>
+      <article class="panel" data-p="chart"><header><h2>Equity</h2>${chips("range", [["24h", "24h"], ["7d", "7 days"], ["30d", "30 days"], ["all", "All"]], S.range)}</header><div class="chart-box" id="eqChart"></div></article>
+      <article class="panel" data-p="pos"></article><article class="panel" data-p="feed"></article>`;
   }
+  const P = (n) => $(`[data-p="${n}"]`, el), a = s.account, w = s.slots;
+  put(P("equity"), `<div class="k">Account equity${helpBtn("equity")}</div><div class="big">${eur(a.equity_eur)}</div>
+    <dl class="mini"><div><dt>24 hours</dt><dd class="${cls(s.day_eur)}">${signedEur(s.day_eur)}</dd></div><div><dt>Since start</dt><dd class="${cls(s.result_eur)}">${signedEur(s.result_eur)}${s.start_equity_eur && s.result_eur != null ? ` <span class="muted">${pct(s.result_eur / s.start_equity_eur, 1, true)}</span>` : ""}</dd></div><div><dt>Drawdown${helpBtn("drawdown")}</dt><dd>${pct(s.drawdown, 1)} <span class="muted">of ${pct(s.limits.drawdown_halt_pct)} max</span></dd></div></dl>`);
+  if (put(P("week"), `<div class="k">Last 7 days</div><div class="big ${cls(s.week_eur)}">${signedEur(s.week_eur)}</div><div id="dayBars"></div>`)) drawDays();
+  put(P("risk"), `<div class="k">Risk in use${helpBtn("risk")}</div>${meter("Margin", a.margin_eur || 0, s.limits.max_margin_pct, a.equity_eur)}${meter("Open risk", a.open_risk_eur || 0, s.limits.max_open_risk_pct, a.equity_eur)}<p class="note">${s.positions.filter((p) => p.source !== "sunday").length} of ${w.weekly} weekly slots, ${s.positions.filter((p) => p.source === "sunday").length} of ${w.sunday} Sunday slots</p>`);
+  put(P("sched"), `<div class="k">Next up</div>${scheduleCard(s)}`);
+  put(P("pos"), `<header><h2>Open positions</h2><span class="muted">${s.positions.length || "none"}</span></header>${s.positions.length ? `<div class="scroll"><table class="grid"><thead><tr><th>Contract${helpBtn("source")}</th><th class="num">Size</th><th class="num">Result</th><th>Stop to target${helpBtn("track")}</th><th class="num">Entry</th><th class="num">Closes in</th><th>Stop-loss</th></tr></thead><tbody>${s.positions.map((p) => positionRow(p, s.now)).join("")}</tbody></table></div>` : empty("No open positions", `The next scan is ${until(s.schedule.weekly_scan - s.now)} away. The bot only opens trades that pass every check, so some days it opens none.`)}`);
+  const ev = s.events.filter((e) => S.feed === "all" || (S.feed === "trades" ? ["open", "close", "adopt", "extend", "stop_set"].includes(e.kind) : e.level !== "info"));
+  put(P("feed"), `<header><h2>Activity</h2>${chips("feed", [["all", "All"], ["trades", "Trades"], ["problems", "Problems"]], S.feed)}</header>${ev.length ? `<ol class="feed">${ev.slice(0, 40).map((e) => `<li class="${esc(e.level)}"><time>${when(e.ts)}</time><span>${esc(e.msg)}</span></li>`).join("")}</ol>` : empty("Nothing here", S.feed === "problems" ? "No problems recorded recently." : "The bot's actions will be listed here.")}`);
+}
+function drawDays() { const el = $("#dayBars"); if (el && S.equity) dayBars(el, S.equity.days.slice(-7)); }
+function drawEquity() { const el = $("#eqChart"); if (el && S.equity) equityChart(el, S.equity.points, S.range); }
 
-  const isHoliday = S.status === "holiday";
-  const nowX = padX + trackW * nowFrac;
-  const sweetStart = padX + trackW * 0.58;
-  const sweetEnd = padX + trackW * 0.72;
-  const fillCol = S.status === "open" ? "var(--up)" : S.status === "hold" ? "var(--blue)" : "var(--faint)";
+// ---------- trades ----------
+const EXIT = { stop: "Stop-loss", target: "Target", time: "Time limit", sunday_exit: "Monday exit", signal_flip: "Signal reversed", close_all: "Closed on request", external: "Closed outside the bot", liquidation: "Liquidated", unprotected: "Stop refused" };
+function breakdown(name, d, labels = {}) {
+  const rows = Object.entries(d || {});
+  return `<table class="kv"><caption>${name}</caption><thead><tr><th></th><th class="num">Trades</th><th class="num">Won</th><th class="num">Avg R</th>${rows[0]?.[1].net_eur != null ? `<th class="num">Net</th>` : ""}</tr></thead><tbody>${rows.map(([k, v]) => `<tr><th scope="row">${esc(labels[k] || title(k))}</th><td class="num">${v.n}</td><td class="num">${pct(v.win_rate)}</td><td class="num">${R(v.avg_r)}${v.se_r != null ? ` <span class="muted">±${v.se_r.toFixed(2)}</span>` : ""}</td>${v.net_eur != null ? `<td class="num ${cls(v.net_eur)}">${signedEur(v.net_eur)}</td>` : ""}</tr>`).join("")}</tbody></table>`;
+}
+function tradeDetail(t) {
+  const d = S.detail[t.id];
+  if (!d) return `<div class="detail muted">Loading…</div>`;
+  const pil = Object.entries(d.pillars || {});
+  return `<div class="detail"><div>${d.headline ? `<h3>${esc(d.headline)}</h3>` : ""}<p>${esc(d.thesis || d.note || "No scan record: this position was not opened by a scan.")}</p>${d.flags.length ? `<ul class="flags">${d.flags.map((f) => `<li>${esc(f)}</li>`).join("")}</ul>` : ""}</div>
+    <div><dl class="mini cols"><div><dt>Planned entry</dt><dd>${px(t.plan_entry_px)}</dd></div><div><dt>Stop</dt><dd>${px(t.stop_px)}</dd></div><div><dt>Target</dt><dd>${px(t.target_px)}</dd></div><div><dt>Worst point</dt><dd>${t.mae_pct != null ? `−${t.mae_pct.toFixed(1)}%` : "–"}</dd></div><div><dt>Best point</dt><dd>${t.mfe_pct != null ? `+${t.mfe_pct.toFixed(1)}%` : "–"}</dd></div><div><dt>Fees</dt><dd>${eur((t.fees_usd || 0) / (t.eurusd || 1))}</dd></div><div><dt>Funding</dt><dd>${signedEur((t.funding_usd || 0) / (t.eurusd || 1))}</dd></div><div><dt>Expected</dt><dd>${R(t.expected_r)}</dd></div></dl>
+    ${pil.length ? `<div class="pillars">${pil.map(([k, v]) => `<div><span>${esc(title(k))}</span><i><b style="width:${Math.max(0, Math.min(100, v || 0))}%"></b></i><span class="num">${Math.round(v || 0)}</span></div>`).join("")}</div>` : ""}</div></div>`;
+}
+function renderTrades() {
+  const el = $("#view-trades"), d = S.trades;
+  if (!d) return put(el, `<p class="loading">Loading trades…</p>`);
+  const p = d.performance, a = p.trades.all, rate = S.state?.account?.eurusd || 1;
+  if (!d.trades.length) return put(el, `<article class="panel">${empty("No closed trades yet", "Each closed trade appears here with its exact fees and funding from Kraken's account log.")}</article>`);
+  const list = d.trades.filter((t) => S.source === "all" || t.source === S.source);
+  const html = `<div class="strip">${stat("Net result", `<span class="${cls(a.net_eur)}">${signedEur(a.net_eur)}</span>`, `${a.n} trades`)}${stat("Won", pct(a.win_rate))}${stat("Average", R(a.avg_r), a.se_r != null ? `± ${a.se_r.toFixed(2)}, predicted ${R(a.pred_r)}` : "", "r")}${stat("Fees paid", eur(p.fees_usd / rate))}${stat("Funding", signedEur(p.funding_usd / rate))}${stat("Max drawdown", pct(p.max_drawdown, 1))}</div>
+    <article class="panel"><header><h2>Every trade, oldest first</h2><span class="muted">height is the result in R</span></header><div class="chart-box" id="rChart"></div></article>
+    <article class="panel"><header><h2>Where results come from</h2></header><div class="tri">${breakdown("Type", p.trades.by_source)}${breakdown("Side", p.trades.by_side)}${breakdown("Exit", p.trades.by_exit_reason, EXIT)}</div></article>
+    <article class="panel"><header><h2>Closed trades</h2>${chips("source", [["all", "All"], ["weekly", "Weekly"], ["sunday", "Sunday"], ["adopted", "Adopted"]], S.source)}</header>${list.length ? `<div class="scroll"><table class="grid"><thead><tr><th>Contract</th><th>Closed</th><th class="num">Held</th><th class="num">Entry</th><th class="num">Exit</th><th>Why it closed</th><th class="num">Result</th><th class="num">R</th><th></th></tr></thead><tbody>${list.map((t) => `<tr class="click" data-trade="${t.id}"><th scope="row"><div class="sym"><b>${esc(t.display)}</b>${side(t.side)}${tag(t.source)}</div></th><td>${when(t.closed_at)}</td><td class="num">${inTime(t.closed_at - t.opened_at)}</td><td class="num">${px(t.entry_px)}</td><td class="num">${px(t.exit_px)}</td><td>${esc(EXIT[t.exit_reason] || title(t.exit_reason))}</td><td class="num"><b class="${cls(t.net_eur)}">${signedEur(t.net_eur)}</b></td><td class="num">${R(t.r)}</td><td><button type="button" class="more" aria-expanded="${S.open.has(t.id)}" aria-label="Details of trade ${t.id}">${S.open.has(t.id) ? "Hide" : "Details"}</button></td></tr>${S.open.has(t.id) ? `<tr class="sub"><td colspan="9">${tradeDetail(t)}</td></tr>` : ""}`).join("")}</tbody></table></div>` : empty("None of this type yet", "Pick another filter to see other trades.")}</article>`;
+  if (put(el, html)) rBars($("#rChart"), [...d.trades].reverse());
+}
 
-  let svg = `
-    <rect x="${padX}" y="${y - 2}" width="${trackW}" height="4" rx="0" fill="var(--panel-3)"/>
-    <rect x="${sweetStart}" y="${y - 4}" width="${sweetEnd - sweetStart}" height="8" rx="0" fill="rgba(74, 222, 128, 0.18)" stroke="var(--up)" stroke-width="0.9"/>
-  `;
-  if (!isHoliday && nowFrac > 0) {
-    svg += `<rect x="${padX}" y="${y - 2}" width="${Math.max(4, nowX - padX)}" height="4" rx="0" fill="${fillCol}"/>`;
+// ---------- signals ----------
+const ACTION = { open: ["ok-t", "Opened"], skip: ["muted", "Not opened"], hold: ["", "Kept"], extend: ["ok-t", "Held longer"], close: ["bad-t", "Closed"] };
+function renderSignals() {
+  const el = $("#view-signals"), d = S.signals;
+  if (!d) return put(el, `<p class="loading">Loading signals…</p>`);
+  const c = d.scan, sh = d.shadows;
+  const picker = d.scans.length ? `<select id="scanPick" aria-label="Scan">${d.scans.map((s) => `<option value="${s.id}" ${c?.id === s.id ? "selected" : ""} ${s.status !== "done" ? "disabled" : ""}>${title(s.kind)} · ${when(s.started_at)}${s.status !== "done" ? ` · ${s.status}` : ""}</option>`).join("")}</select>` : "";
+  let html = `<article class="panel"><header><h2>What the scan found and what the bot did</h2>${picker}</header>`;
+  if (!c) html += empty("No finished scan yet", `The first scan runs ${S.state ? when(S.state.schedule.weekly_scan) : "at the next slot"}.`);
+  else {
+    const reg = c.regime?.label || c.regime?.sub_regime;
+    if (c.kind === "weekly") html += `<p class="lead">${reg ? `Market regime: <b>${esc(title(reg))}</b>. ` : ""}${c.coverage?.scanned || 0} contracts checked, ${c.counts?.strong_trade || 0} strong, ${c.counts?.tactical_trade || 0} tactical, ${c.counts?.watch || 0} to watch.${c.equity_feed_ok === false ? ` <span class="warn-t">The Nasdaq feed was unavailable, so single stocks were not opened.</span>` : ""}</p>`;
+    html += d.decisions.length ? `<div class="scroll"><table class="grid"><thead><tr><th>Contract</th><th>Signal</th><th class="num">Score</th><th class="num">Expected${helpBtn("r")}</th><th>Bot</th><th>Why</th></tr></thead><tbody>${d.decisions.map((x) => `<tr><th scope="row"><div class="sym"><b>${esc(x.display)}</b>${side(x.side)}</div></th><td>${x.tier ? esc(title(x.tier.replace("_trade", ""))) : "–"}</td><td class="num">${x.score != null ? Math.round(x.score) : "–"}</td><td class="num">${R(x.expected_r)}</td><td><b class="${ACTION[x.action]?.[0] || ""}">${ACTION[x.action]?.[1] || esc(x.action)}</b></td><td class="wrap">${esc(x.reason)}</td></tr>`).join("")}</tbody></table></div>` : empty("No tradeable signal in this scan", "Nothing passed the scanner's checks, so there was nothing to open.");
+    if (d.watch.length) html += `<details class="more-rows"><summary>${d.watch.length} more contracts the scan looked at closely</summary><div class="scroll"><table class="grid"><tbody>${d.watch.map((x) => `<tr><th scope="row"><div class="sym"><b>${esc(x.display)}</b>${side(x.side)}</div></th><td class="num">${x.score != null ? Math.round(x.score) : x.move != null ? pct(x.move, 1, true) : "–"}</td><td class="wrap">${esc(x.reason)}</td></tr>`).join("")}</tbody></table></div></details>`;
   }
-  nodes.forEach((n) => {
-    const nx = padX + trackW * n.fr;
-    const done = !isHoliday && now >= n.ts;
-    const dotCol = done ? fillCol : n.key ? "var(--mute)" : "var(--faint)";
-    svg += `<circle cx="${nx}" cy="${y}" r="${n.key ? 3.5 : 2.8}" fill="${dotCol}" stroke="var(--panel)" stroke-width="1.4"/>`;
-    svg += `<text x="${nx}" y="${y + 17}" text-anchor="middle" fill="${done ? "var(--text)" : "var(--mute)"}" font-size="10.5" font-weight="${n.key ? "600" : "500"}">${esc(n.lbl)}</text>`;
-    svg += `<text x="${nx}" y="${y + 30}" text-anchor="middle" fill="var(--faint)" font-family="var(--f-mono)" font-size="9">${esc(n.sub)}</text>`;
-  });
-  if (!isHoliday) {
-    svg += `<circle cx="${nowX}" cy="${y}" r="5.5" fill="${fillCol}" fill-opacity="0.25"/>`;
-    svg += `<circle cx="${nowX}" cy="${y}" r="3" fill="var(--text)"/>`;
-    svg += `<rect x="${nowX - 18}" y="2" width="36" height="14" rx="0" fill="${fillCol}"/>`;
-    svg += `<text x="${nowX}" y="12" text-anchor="middle" fill="var(--bg)" font-family="var(--f-mono)" font-size="9" font-weight="600">NOW</text>`;
+  html += `</article><article class="panel"><header><h2>What every signal went on to do${helpBtn("shadow")}</h2><span class="muted">${sh.all.n || 0} finished</span></header>${sh.all.n ? `<div class="tri">${breakdown("Signal", sh.by_tier)}${breakdown("Side", sh.by_side)}${breakdown("Setup", sh.by_strategy)}</div>` : empty("No signal has run its course yet", "Signals take up to five days to resolve. Results collect here from then on.")}</article>`;
+  put(el, html);
+}
+
+// ---------- reviews ----------
+const REVIEW = { deployed: ["ok", "Changes live"], no_change: ["idle", "No change"], rejected: ["warn", "Rejected by the safety gate"], rolled_back: ["bad", "Rolled back"], failed: ["bad", "Failed"], running: ["warn", "Running"] };
+// Small, safe Markdown: everything is escaped first, then headings, lists, tables, bold and code are marked up.
+function md(src) {
+  const inline = (s) => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
+  const out = []; let list = null, table = null, para = [];
+  const flush = () => { if (para.length) out.push(`<p>${inline(para.join(" "))}</p>`); if (list) out.push(`<${list.t}>${list.i.map((x) => `<li>${inline(x)}</li>`).join("")}</${list.t}>`); if (table) out.push(`<div class="scroll"><table class="kv">${table.map((r, i) => `<tr>${r.map((c) => (i ? `<td>${inline(c)}</td>` : `<th>${inline(c)}</th>`)).join("")}</tr>`).join("")}</table></div>`); para = []; list = table = null; };
+  for (const l of String(src || "").split("\n")) {
+    let m;
+    if (!l.trim()) flush();
+    else if ((m = l.match(/^(#{1,4})\s+(.*)/))) { flush(); out.push(`<h${Math.min(6, m[1].length + 2)}>${inline(m[2])}</h${Math.min(6, m[1].length + 2)}>`); }
+    else if (/^\s*\|.*\|\s*$/.test(l)) { if (!table) { flush(); table = []; } if (!/^[\s|:-]+$/.test(l)) table.push(l.trim().slice(1, -1).split("|").map((c) => c.trim())); }
+    else if ((m = l.match(/^\s*(?:[-*]|(\d+)\.)\s+(.*)/))) { const t = m[1] ? "ol" : "ul"; if (!list || list.t !== t) { flush(); list = { t, i: [] }; } list.i.push(m[2]); }
+    else if (list && /^\s+/.test(l)) list.i[list.i.length - 1] += " " + l.trim();
+    else para.push(l.trim());
   }
-  return `<svg class="wk-tl-svg" viewBox="0 0 ${W} ${H}">${svg}</svg>`;
+  flush();
+  return out.join("");
 }
-
-function renderWkPayoffSvg(totRev, totEv, totLoss, capEur) {
-  const cap30 = Math.max(5, Number(capEur || 200) * 0.3);
-  const maxAbs = Math.max(cap30, totRev, Math.abs(totLoss), 15);
-  const cx = 112;
-  const halfW = 104;
-  const items = [
-    { lbl: "If Reverts", val: totRev, col: "var(--up)" },
-    { lbl: "Expected EV", val: totEv, col: "#7dd3fc" },
-    { lbl: "All Stops Hit", val: -totLoss, col: "var(--down)" },
-  ];
-  const capX = cx - (cap30 / maxAbs) * halfW;
-  let svg = `<line x1="${cx}" y1="4" x2="${cx}" y2="70" stroke="var(--line-strong)" stroke-width="1"/>`;
-  svg += `<line x1="${capX}" y1="4" x2="${capX}" y2="64" stroke="var(--warn)" stroke-width="1" stroke-dasharray="3 2"/>`;
-  svg += `<text x="${capX}" y="72" text-anchor="middle" fill="var(--warn)" font-family="var(--f-mono)" font-size="8.5">30% cap</text>`;
-
-  items.forEach((it, i) => {
-    const y = 7 + i * 21;
-    const w = Math.max(4, (Math.abs(it.val) / maxAbs) * halfW);
-    const pos = it.val >= 0;
-    const bx = pos ? cx + 1 : cx - w - 1;
-    const tx = pos ? bx + w + 5 : bx - 5;
-    svg += `<text x="2" y="${y + 10}" fill="var(--mute)" font-size="10">${it.lbl}</text>`;
-    svg += `<rect x="${bx}" y="${y + 1}" width="${w}" height="11" rx="0" fill="${it.col}"/>`;
-    svg += `<text x="${tx}" y="${y + 10}" text-anchor="${pos ? "start" : "end"}" fill="${it.col}" font-family="var(--f-mono)" font-size="10">${fmtSignedEur(it.val)}</text>`;
-  });
-  return `<svg class="wk-payoff-svg" viewBox="0 0 280 74">${svg}</svg>`;
-}
-
-function renderWkEvidenceCard(ev) {
-  const winPct = Math.round(Number(ev.green_rate || 0) * 100);
-  const r = 24;
-  const cx = 36;
-  const cy = 36;
-  const C = 2 * Math.PI * r;
-  const train = Number(ev.train_net_pct ?? 0.25);
-  const holdout = Number(ev.holdout_net_pct ?? 2.29);
-  const maxBar = Math.max(2.5, Math.abs(train), Math.abs(holdout));
-  const w1 = Math.max(6, Math.round((Math.abs(train) / maxBar) * 64));
-  const w2 = Math.max(6, Math.round((Math.abs(holdout) / maxBar) * 64));
-  let ticks = "";
-  for (let a = 0; a < 360; a += 30) {
-    const rad = (a * Math.PI) / 180;
-    ticks += `<line x1="${(cx + Math.cos(rad) * (r + 3.5)).toFixed(1)}" y1="${(cy + Math.sin(rad) * (r + 3.5)).toFixed(1)}" x2="${(cx + Math.cos(rad) * (r + 5.5)).toFixed(1)}" y2="${(cy + Math.sin(rad) * (r + 5.5)).toFixed(1)}" stroke="var(--line-strong)" stroke-width="1"/>`;
-  }
-
-  return `<div class="wk-ev-wrap">
-    <svg width="72" height="72" viewBox="0 0 72 72" style="flex-shrink:0">
-      ${ticks}
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--panel-3)" stroke-width="4"/>
-      <circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="var(--up)" stroke-width="4" stroke-linecap="butt" stroke-dasharray="${((winPct / 100) * C).toFixed(2)} ${C.toFixed(2)}" transform="rotate(-90 ${cx} ${cy})"/>
-      <text x="${cx}" y="${cy + 3}" text-anchor="middle" fill="var(--text)" font-family="var(--f-mono)" font-size="14" font-weight="600">${winPct}%</text>
-      <text x="${cx}" y="${cy + 13}" text-anchor="middle" fill="var(--faint)" font-family="var(--f-mono)" font-size="7.5">GREEN</text>
-    </svg>
-    <svg class="wk-regime-svg" viewBox="0 0 195 72">
-      <text x="0" y="14" fill="var(--mute)" font-size="10">Nov–Jul</text>
-      <rect x="64" y="5" width="${w1}" height="10" rx="0" fill="var(--faint)"/>
-      <text x="${69 + w1}" y="14" fill="var(--mute)" font-family="var(--f-mono)" font-size="10">${train >= 0 ? "+" : ""}${train}%</text>
-
-      <text x="0" y="37" fill="var(--text)" font-size="10" font-weight="600">Aug–Nov</text>
-      <rect x="64" y="28" width="${w2}" height="10" rx="0" fill="var(--up)"/>
-      <text x="${69 + w2}" y="37" fill="var(--up)" font-family="var(--f-mono)" font-size="10" font-weight="600">${holdout >= 0 ? "+" : ""}${holdout}%</text>
-
-      <text x="0" y="62" fill="var(--faint)" font-family="var(--f-mono)" font-size="9.5">${ev.trades} trades · avg <tspan fill="var(--up)">+${ev.net_per_trade_pct}%</tspan> · worst <tspan fill="var(--down)">${ev.worst_pct}%</tspan></text>
-    </svg>
-  </div>`;
-}
-
-function renderWkDriftScannerSvg(rows) {
-  const moved = rows.filter((r) => r.move != null);
-  if (!moved.length) {
-    return `<div class="mini muted" style="padding:10px 2px">Waiting for Friday's close to measure weekend drift.</div>`;
-  }
-  const shown = state.wkShowAllDrift ? moved : moved.slice(0, 14);
-  const W = 820;
-  const rowH = 22;
-  const topPad = 24;
-  const botPad = 8;
-  const H = topPad + shown.length * rowH + botPad;
-  const cx = 430;
-  const maxPct = Math.max(3.5, ...shown.map((r) => Math.abs(r.move * 100) * 1.15));
-  const halfW = 290;
-  const xOf = (mvPct) => cx + Math.max(-1, Math.min(1, mvPct / maxPct)) * halfW;
-  const xM1 = xOf(-1);
-  const xP1 = xOf(1);
-
-  let svg = `
-    <rect x="${xM1}" y="${topPad}" width="${xP1 - xM1}" height="${shown.length * rowH}" fill="var(--panel-2)" fill-opacity="0.5"/>
-    <line x1="${cx}" y1="${topPad}" x2="${cx}" y2="${H - botPad}" stroke="var(--line-strong)" stroke-width="1"/>
-    <line x1="${xM1}" y1="${topPad - 4}" x2="${xM1}" y2="${H - botPad}" stroke="var(--up)" stroke-width="1" stroke-dasharray="3 3"/>
-    <line x1="${xP1}" y1="${topPad - 4}" x2="${xP1}" y2="${H - botPad}" stroke="var(--down)" stroke-width="1" stroke-dasharray="3 3"/>
-    <text x="${xM1}" y="14" text-anchor="middle" fill="var(--up)" font-family="var(--f-mono)" font-size="9.5" font-weight="600">−1% FADE LONG</text>
-    <text x="${cx}" y="14" text-anchor="middle" fill="var(--faint)" font-family="var(--f-mono)" font-size="9">±1% NOISE</text>
-    <text x="${xP1}" y="14" text-anchor="middle" fill="var(--down)" font-family="var(--f-mono)" font-size="9.5" font-weight="600">+1% FADE SHORT</text>
-  `;
-
-  shown.forEach((r, i) => {
-    const mvPct = r.move * 100;
-    const y = topPad + i * rowH;
-    const barX = mvPct >= 0 ? cx : xOf(mvPct);
-    const barW = Math.max(3, Math.abs(xOf(mvPct) - cx));
-    const active = Boolean(r.in_book);
-    const col = !active ? "var(--faint)" : r.signal === "short" ? "var(--down)" : "var(--up)";
-    const lblX = mvPct >= 0 ? barX + barW + 6 : barX - 6;
-    const anchor = mvPct >= 0 ? "start" : "end";
-    svg += `<g class="${active ? "wk-drift-row" : ""}" ${active ? `data-wk-jump-ticket="${esc(r.symbol)}"` : ""}>
-      <rect class="wk-hit-bg" x="0" y="${y}" width="${W}" height="${rowH}" fill="transparent" rx="0"/>
-      <text x="12" y="${y + 15}" fill="${active ? "var(--text)" : "var(--faint)"}" font-family="var(--f-mono)" font-size="10.5" font-weight="${active ? "600" : "400"}">${esc(r.display)}</text>
-      <text x="72" y="${y + 15}" fill="var(--faint)" font-size="10">${esc((r.name || "").slice(0, 14))}</text>
-      <rect x="${barX}" y="${y + 5}" width="${barW}" height="12" rx="0" fill="${col}" fill-opacity="${active ? "0.88" : "0.45"}"/>
-      <text x="${lblX}" y="${y + 14.5}" text-anchor="${anchor}" fill="${active ? col : "var(--faint)"}" font-family="var(--f-mono)" font-size="10" font-weight="${active ? "600" : "400"}">${fmtPct(mvPct, 2, true)}${active ? ` · ${r.signal.toUpperCase()}` : ""}</text>
-    </g>`;
-  });
-  return `<svg class="wk-drift-svg" viewBox="0 0 ${W} ${H}">${svg}</svg>`;
-}
-
-function renderWkSnapbackSvg(r) {
-  const p = r.plan;
-  if (!r.fri_close || !r.price || !p?.stop) return "";
-  const W = 330;
-  const H = 62;
-  const padL = 34;
-  const padR = 34;
-  const barY = 30;
-  const pts = [
-    { lbl: "Fri", val: r.fri_close, col: "var(--up)", pos: "bot" },
-    { lbl: "Now", val: r.price, col: "var(--text)", pos: "top" },
-    { lbl: "Stop", val: p.stop, col: "var(--down)", pos: "bot" },
-  ];
-  const lo = Math.min(...pts.map((pt) => pt.val));
-  const hi = Math.max(...pts.map((pt) => pt.val));
-  const span = hi - lo || 1;
-  const xOf = (v) => padL + ((v - lo) / span) * (W - padL - padR);
-
-  const xFri = xOf(r.fri_close);
-  const xNow = xOf(r.price);
-  const xStop = xOf(p.stop);
-  const snapX = Math.min(xFri, xNow);
-  const snapW = Math.abs(xFri - xNow);
-  const riskX = Math.min(xNow, xStop);
-  const riskW = Math.abs(xStop - xNow);
-  const dir = xFri < xNow ? -1 : 1;
-  const ax1 = xNow + dir * 4;
-  const ax2 = xFri - dir * 5;
-
-  let svg = `
-    <rect x="${padL}" y="${barY - 3}" width="${W - padL - padR}" height="6" rx="0" fill="var(--panel-2)"/>
-    <rect x="${snapX}" y="${barY - 3}" width="${Math.max(4, snapW)}" height="6" rx="0" fill="rgba(74, 222, 128, 0.35)"/>
-    <rect x="${riskX}" y="${barY - 3}" width="${Math.max(4, riskW)}" height="6" rx="0" fill="rgba(248, 113, 113, 0.30)"/>
-    <line x1="${ax1}" y1="${barY}" x2="${ax2}" y2="${barY}" stroke="var(--up)" stroke-width="1.5"/>
-    <polygon points="${xFri - dir * 2},${barY} ${xFri - dir * 7},${barY - 3.5} ${xFri - dir * 7},${barY + 3.5}" fill="var(--up)"/>
-  `;
-  pts.forEach((pt) => {
-    const px = xOf(pt.val);
-    const ly = pt.pos === "top" ? barY - 11 : barY + 18;
-    svg += `<circle cx="${px}" cy="${barY}" r="3" fill="${pt.col}" stroke="var(--bg)" stroke-width="1.3"/>`;
-    svg += `<text x="${px}" y="${ly}" text-anchor="middle" fill="${pt.col}" font-family="var(--f-mono)" font-size="9" font-weight="600">${pt.lbl} $${fmtPx(pt.val)}</text>`;
-  });
-  return `<svg class="wk-snap-svg" viewBox="0 0 ${W} ${H}">${svg}</svg>`;
-}
-
-async function renderWeekend(force = false) {
-  const el = $("#weekendView");
-  if (!state.weekend || force) {
-    if (!state.weekend) el.innerHTML = `<p class="muted" style="padding:16px">Loading…</p>`;
-    const res = await api("/api/weekend");
-    state.weekend = res;
-    if (!res.latest || res.latest.schedule.fri_close !== res.schedule.fri_close || force) {
-      state.weekend.latest = await api("/api/weekend/scan", { method: "POST" });
-    }
-  }
-  drawWeekendView();
-}
-
-function drawWeekendView() {
-  const el = $("#weekendView");
-  if (!el || !state.weekend?.latest) return;
-  const L = state.weekend.latest;
-  const S = L.schedule;
-  const now = Date.now() / 1000;
-  const st = S.status;
-  const meta = WK_STATUS_META[st] || WK_STATUS_META.weekday;
-  const next = st === "weekday" || st === "waiting"
-    ? [meta.cdLbl, S.window_open]
-    : st === "open"
-      ? [meta.cdLbl, S.window_close]
-      : st === "hold"
-        ? [meta.cdLbl, S.exit]
-        : null;
-
-  const book = L.rows.filter((r) => r.in_book);
-  const preview = !L.actionable;
-  const isHoliday = st === "holiday";
-  const sameSide = book.length >= 3 && book.filter((r) => r.signal === book[0].signal).length / book.length >= 0.75;
-  const shortN = book.filter((r) => r.signal === "short").length;
-  const longN = book.filter((r) => r.signal === "long").length;
-
-  const pf = getPortfolioState();
-  const derivLookup = pf?.lookup?.deriv_by_symbol || {};
-  const matchedOpen = L.rows.map((r) => derivLookup[r.symbol]).filter(Boolean);
-
-  const totRev = book.reduce((acc, r) => {
-    const p = r.plan;
-    return acc + (p ? p.notional_eur * Math.abs(r.move || 0) - (p.notional_eur * p.cost_pct) / 100 : 0);
-  }, 0);
-
-  const movedCount = L.rows.filter((r) => r.move != null).length;
-  const visibleRows = L.rows.filter((r) => {
-    if (state.wkTableFilter === "book") return Boolean(r.in_book);
-    if (state.wkTableFilter === "other") return !r.in_book;
-    return true;
-  });
-  const maxRowMove = Math.max(2.0, ...L.rows.map((r) => Math.abs((r.move || 0) * 100)));
-
-  el.innerHTML = `
-    <div class="wk-shell">
-      <section class="wk-card wk-toolbar ${esc(st)}">
-        <div class="wk-tb-left">
-          <h1>Sunday Trades</h1>
-          <span class="wk-status-pill ${esc(meta.cls)}">${esc(meta.pill)}</span>
-          ${helpBtn("wk_strategy")}
-        </div>
-        <div class="wk-countdown">
-          ${next
-            ? `<span class="k">${esc(next[0])}</span><span class="v" data-countdown="${next[1]}">${fmtIn(next[1] - now)}</span><span class="s">· ${fmtWhen(next[1])} (${esc(TZ)})</span>`
-            : `<span class="k">NYSE Closed</span><span class="s">Next check next Friday</span>`}
-        </div>
-        <div class="wk-tb-right">
-          ${book.length ? `<button type="button" class="${L.actionable ? "scan" : "ghost"}" id="wkOpenBookBtn">${icon("bolt")}Open Book (${book.length}) + Stops</button>` : ""}
-          ${matchedOpen.length ? `<button type="button" class="mini-btn act-danger" id="wkCloseBookBtn" style="padding:6px 10px">Close Open (${matchedOpen.length})</button>` : ""}
-          <button type="button" class="ghost" id="wkCheck">${icon("refresh")}Check Moves</button>
-        </div>
-      </section>
-
-      <div class="wk-note warn-t" id="wkError" aria-live="polite"></div>
-
-      <section class="wk-card wk-timeline-card">
-        <div class="wk-card-head">
-          <span class="lbl">Weekend Cycle ${helpBtn("wk_timeline")}</span>
-          <span class="mini muted">Green zone = best entry before Sunday futures reopen · checked ${fmtWhen(L.scanned_at)}</span>
-        </div>
-        ${renderWkTimelineSvg(S, now)}
-      </section>
-
-      ${isHoliday ? `
-        <section class="wk-card wk-holiday-box">
-          <h2>No trade this weekend</h2>
-          <p class="mini muted">A US market holiday falls next to this weekend, so Wall Street reopening timing is skipped.</p>
-        </section>
-      ` : `
-        <section class="wk-vis-grid">
-          <div class="wk-vis-card">
-            <div class="wk-card-head">
-              <span class="lbl">Book Risk &amp; Reward ${helpBtn("wk_book")}</span>
-              ${book.length ? `<span class="wk-pill-up">EV ${fmtSignedEur(L.book.ev_eur)}</span>` : `<span class="wk-arch-pill">No trades</span>`}
-            </div>
-            <div class="wk-vis-big">
-              <span>${book.length} Trade${book.length === 1 ? "" : "s"}</span>
-              <span class="mini muted">${shortN} Short · ${longN} Long</span>
-            </div>
-            ${book.length
-              ? renderWkPayoffSvg(totRev, L.book.ev_eur || 0, L.book.max_loss_eur || 0, L.book.capital_eur || 200)
-              : `<div class="mini muted" style="padding:14px 0">No contract moved more than 1% since Friday's close.</div>`}
-          </div>
-
-          <div class="wk-vis-card">
-            <div class="wk-card-head">
-              <span class="lbl">1-Year Evidence ${helpBtn("wk_evidence")}</span>
-              <span class="wk-pill-warn">Start small</span>
-            </div>
-            ${renderWkEvidenceCard(L.evidence)}
-          </div>
-        </section>
-
-        <section class="wk-card wk-drift-card">
-          <div class="wk-card-head">
-            <span class="lbl">Weekend Drift Scanner (±1% Threshold) ${helpBtn("wk_drift")}</span>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-              ${sameSide
-                ? `<span class="wk-pill-warn">${book.filter((r) => r.signal === book[0].signal).length}/${book.length} same side (${book[0].signal.toUpperCase()})</span>`
-                : book.length
-                  ? `<span class="wk-arch-pill">${shortN}S / ${longN}L · Click bar to jump</span>`
-                  : ""}
-              ${movedCount > 14 ? `<button type="button" class="mini-btn" id="wkDriftToggleBtn">${state.wkShowAllDrift ? "Top 14" : `Show all (${movedCount})`}</button>` : ""}
-            </div>
-          </div>
-          ${renderWkDriftScannerSvg(L.rows)}
-        </section>
-
-        <section class="wk-tickets-sec">
-          <div class="wk-tickets-head">
-            <h2>${preview ? "Preview: Qualifying Moves" : "Positions to Open Now"}</h2>
-            <span class="mini muted">${book.length ? (preview ? `Preview only · re-check after ${fmtWhen(S.window_open)}` : `Open at market · 3× stop · exit ${fmtWhen(S.exit)}`) : "Threshold: >1% move since Friday close"}</span>
-          </div>
-          ${book.length
-            ? `<div class="wk-tickets">${book.map((r) => wkTicket(r, S, preview, derivLookup)).join("")}</div>`
-            : `<div class="wk-card" style="padding:18px;text-align:center"><span class="mini muted">Nothing moved more than 1% since Friday's close.</span></div>`}
-        </section>
-
-        <section class="wk-card wk-board">
-          <div class="wk-filters">
-            <b>All Stock &amp; Index Perps</b>
-            <div class="chips">
-              <button type="button" data-wk-tfilter="all" class="${state.wkTableFilter === "all" ? "on" : ""}">All (${L.rows.length})</button>
-              <button type="button" data-wk-tfilter="book" class="${state.wkTableFilter === "book" ? "on" : ""}">In Book (${book.length})</button>
-              <button type="button" data-wk-tfilter="other" class="${state.wkTableFilter === "other" ? "on" : ""}">Other (${L.rows.length - book.length})</button>
-            </div>
-            <span class="count">${visibleRows.length}/${L.rows.length}</span>
-          </div>
-          <div class="table-wrap">
-            <table class="kv wk-kv">
-              <tr><th>Contract</th><th class="num">Fri Close</th><th class="num">Now</th><th class="num">Move</th><th>Status</th></tr>
-              ${visibleRows.map((r) => {
-                const held = derivLookup[r.symbol];
-                const heldBadge = held ? ` <span class="held-tag ${held.side}">HELD ${held.side.toUpperCase()} (${fmtSignedEur(held.unrealized_pnl_eur)})</span>` : "";
-                const mvPct = r.move != null ? r.move * 100 : null;
-                const barW = mvPct != null ? Math.min(48, Math.max(3, (Math.abs(mvPct) / maxRowMove) * 48)) : 0;
-                const barLeft = mvPct != null ? (mvPct >= 0 ? 50 : 50 - barW) : 50;
-                const barCol = !r.in_book ? "var(--faint)" : r.signal === "short" ? "var(--down)" : "var(--up)";
-                const reasonShort = r.move == null ? "No ref" : Math.abs(mvPct) <= 1.0 ? "Under ±1%" : (r.reason || "Skipped");
-                return `<tr class="${r.in_book ? "" : "dim"}">
-                  <td><b>${esc(r.display)}</b> <span class="muted">${esc(r.name || "")}</span>${heldBadge}</td>
-                  <td class="num">${r.fri_close ? `$${fmtPx(r.fri_close)}` : "–"}</td>
-                  <td class="num">$${fmtPx(r.price)}</td>
-                  <td class="num">
-                    <div class="wk-move-cell">
-                      <span class="${mvPct == null ? "" : mvPct > 0 ? "up" : "down"}">${mvPct == null ? "–" : fmtPct(mvPct, 2, true)}</span>
-                      ${mvPct != null ? `<div class="wk-move-track"><span class="wk-move-zero"></span><span class="wk-move-fill" style="left:${barLeft}%;width:${barW}%;background:${barCol}"></span></div>` : ""}
-                    </div>
-                  </td>
-                  <td>${r.in_book ? `<span class="side ${r.signal}">${r.signal.toUpperCase()}</span>` : `<span class="wk-arch-pill" title="${esc(r.reason || "")}">${esc(reasonShort)}</span>`}</td>
-                </tr>`;
-              }).join("")}
-            </table>
-          </div>
-        </section>
-      `}
-    </div>
-  `;
-
-  $$("[data-wk-pfjump]", el).forEach((btn) =>
-    btn.addEventListener("click", () => {
-      switchView("portfolio");
-      jumpToPortfolioPosition(btn.dataset.wkPfjump);
-    })
-  );
-  const openWkModal = (sym, mode = "open_perp") => {
-    const row = L.rows.find((x) => x.symbol === sym);
-    if (!row || !row.plan) return;
-    openTradeModal({
-      venue: "derivatives",
-      symbol: row.symbol,
-      mode,
-      side: mode === "close_reduce" ? (derivLookup[sym]?.side || row.signal) : row.signal,
-      defaults: mode === "close_reduce" ? {} : {
-        entry: row.price,
-        stop_loss: row.plan.stop,
-        take_profit: null,
-        margin_eur: row.plan.margin_eur,
-        leverage: row.plan.leverage,
-      },
-      onExecuted: applyTradePortfolioUpdate,
-    });
-  };
-  $$("[data-wk-qopen]", el).forEach((btn) =>
-    btn.addEventListener("click", async () => {
-      const row = L.rows.find((x) => x.symbol === btn.dataset.wkQopen);
-      if (!row || !row.plan) return;
-      await quickExecute(
-        "/api/trade/deriv/open",
-        {
-          symbol: row.symbol,
-          side: row.signal,
-          size: row.plan.qty,
-          order_type: "mkt",
-          leverage: row.plan.leverage,
-          stop_loss: row.plan.stop,
-          trigger_signal: "mark",
-        },
-        { label: `Sunday Trade ${row.display} ${row.signal.toUpperCase()} + SL`, onSuccess: (res) => applyTradePortfolioUpdate(res.portfolio) }
-      ).catch(() => {});
-    })
-  );
-  $$("[data-wk-modal]", el).forEach((btn) => btn.addEventListener("click", () => openWkModal(btn.dataset.wkModal, "open_perp")));
-  $$("[data-wk-close]", el).forEach((btn) => btn.addEventListener("click", () => openWkModal(btn.dataset.wkClose, "close_reduce")));
-  $("#wkOpenBookBtn")?.addEventListener("click", async () => {
-    for (const row of book) {
-      await quickExecute(
-        "/api/trade/deriv/open",
-        {
-          symbol: row.symbol,
-          side: row.signal,
-          size: row.plan.qty,
-          order_type: "mkt",
-          leverage: row.plan.leverage,
-          stop_loss: row.plan.stop,
-          trigger_signal: "mark",
-        },
-        { label: `Sunday Book ${row.display} ${row.signal.toUpperCase()}`, onSuccess: (res) => applyTradePortfolioUpdate(res.portfolio) }
-      ).catch(() => {});
-    }
-  });
-  $("#wkCloseBookBtn")?.addEventListener("click", async () => {
-    for (const pos of matchedOpen) {
-      await quickExecute(
-        "/api/trade/deriv/close",
-        { symbol: pos.symbol, side: pos.side, size: pos.size, portion_pct: 100, order_type: "mkt" },
-        { label: `Close ${pos.display}`, onSuccess: (res) => applyTradePortfolioUpdate(res.portfolio) }
-      ).catch(() => {});
-    }
-  });
-  $("#wkCheck")?.addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    btn.classList.add("running");
-    btn.textContent = "Checking…";
-    await renderWeekend(true).catch((err) => {
-      btn.classList.remove("running");
-      btn.innerHTML = `${icon("refresh")}Check Moves`;
-      $("#wkError").textContent = `Check failed: ${err.message}`;
-    });
-  });
-  $$("[data-wk-jump-ticket]", el).forEach((g) =>
-    g.addEventListener("click", () => {
-      const sym = g.dataset.wkJumpTicket;
-      state.wkFlashSym = sym;
-      drawWeekendView();
-      document.getElementById(`wkTicket_${sym}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
-    })
-  );
-  $$("[data-wk-tfilter]", el).forEach((b) =>
-    b.addEventListener("click", () => {
-      state.wkTableFilter = b.dataset.wkTfilter;
-      drawWeekendView();
-    })
-  );
-  $("#wkDriftToggleBtn", el)?.addEventListener("click", () => {
-    state.wkShowAllDrift = !state.wkShowAllDrift;
-    drawWeekendView();
-  });
-
-  clearInterval(state.wkTimer);
-  state.wkTimer = setInterval(() => {
-    const t = Date.now() / 1000;
-    $$("[data-countdown]").forEach((n) => { n.textContent = fmtIn(Number(n.dataset.countdown) - t); });
-    const cur = state.weekend?.latest?.schedule;
-    if (cur && ["window_open", "window_close", "exit"].some((k) => cur[k] <= t && cur[k] > t - 30)) renderWeekend(true);
-  }, 15000);
-}
-
-function wkTicket(r, S, preview, derivLookup = {}) {
-  const p = r.plan;
-  const sg = r.signal === "short" ? -1 : 1;
-  const back = p.notional_eur * Math.abs(r.move) - (p.notional_eur * p.cost_pct) / 100;
-  const held = derivLookup[r.symbol];
-  let krakenStrip = "";
-  if (held) {
-    const same = held.side === r.signal;
-    krakenStrip = `<div class="wk-k-match ${same ? "same" : "conflict"}">
-      <span>${same ? `${icon("check")} Held: <b>${held.side.toUpperCase()}</b> ${held.leverage}× · ${fmtSignedEur(held.unrealized_pnl_eur)}` : `${icon("warn")} Conflict: holding <b>${held.side.toUpperCase()}</b>`}</span>
-      <button type="button" class="mini-btn" data-wk-pfjump="${esc(r.symbol)}">Portfolio →</button>
-    </div>`;
-  }
-  return `<div class="wk-ticket ${r.signal} ${state.wkFlashSym === r.symbol ? "flash" : ""}" id="wkTicket_${esc(r.symbol)}">
-    <div class="wk-t-head">
-      <div class="wk-t-id">
-        <b>${esc(r.display)}</b>
-        <span class="muted">${esc(r.name || "")}</span>
-        <span class="side ${r.signal}">${r.signal.toUpperCase()}</span>
-        <span class="mini muted">${p.leverage}×</span>
-      </div>
-      <b class="${r.move > 0 ? "up" : "down"}">${fmtPct(r.move * 100, 2, true)}</b>
-    </div>
-    ${krakenStrip}
-    <div class="wk-snap-box">
-      <div class="wk-snap-top">
-        <span>Snapback Map ${helpBtn("wk_snapback")}</span>
-        <span>${r.signal === "short" ? "Fade move back down" : "Fade drop back up"} · Liq $${fmtPx(p.liquidation)}</span>
-      </div>
-      ${renderWkSnapbackSvg(r)}
-    </div>
-    <div class="wk-stat-4">
-      <div><div class="k">Margin ${helpBtn("wk_margin")}</div><div class="v">${fmtEur(p.margin_eur, 0)}</div><div class="s">${fmtEur(p.notional_eur, 0)} size</div></div>
-      <div><div class="k">If Reverts ${helpBtn("wk_reverts")}</div><div class="v up">${fmtSignedEur(back)}</div><div class="s">at Fri close</div></div>
-      <div><div class="k">Expected ${helpBtn("wk_ev")}</div><div class="v ${cls(p.ev_eur)}">${fmtSignedEur(p.ev_eur)}</div><div class="s">avg net</div></div>
-      <div><div class="k">Loss @ SL ${helpBtn("wk_stop_loss")}</div><div class="v down">−${fmtEur(p.max_loss_eur)}</div><div class="s">${sg > 0 ? "−" : "+"}${p.stop_pct.toFixed(1)}% stop</div></div>
-    </div>
-    <div class="wk-t-acts">
-      <button type="button" class="mini-btn act-primary" data-wk-qopen="${esc(r.symbol)}">${icon("bolt")}Quick ${r.signal.toUpperCase()} + Stop</button>
-      <button type="button" class="mini-btn" data-wk-modal="${esc(r.symbol)}">Customize &amp; Chart →</button>
-      ${held ? `<button type="button" class="mini-btn act-danger" data-wk-close="${esc(r.symbol)}">Close…</button>` : ""}
-    </div>
-  </div>`;
-}
-
-// ---------- wiring ----------
-function bind() {
-  initHelpSystem();
-  $("#settingsBtn").addEventListener("click", () => openDrawer(true));
-  $("#closeDrawer").addEventListener("click", () => openDrawer(false));
-  $("#scrim").addEventListener("click", () => openDrawer(false));
-  $("#headerPfPill")?.addEventListener("click", () => switchView("portfolio"));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape") openDrawer(false); });
-  $("#settingsForm").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    const patch = {};
-    for (const [, fields] of SETTINGS_FORM) {
-      for (const [key, , type] of fields) {
-        patch[key] = type === "checkbox" ? fd.has(key) : fd.get(key);
-      }
-    }
-    state.settings = await api("/api/settings", { method: "POST", body: JSON.stringify(patch) });
-    openDrawer(false);
-    onCrashSettingsUpdated(state.settings);
-    onPortfolioSettingsUpdated(state.settings);
-    if (state.activeView === "weekend") await renderWeekend(true);
-  });
-  $$(".view").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
-}
-
-bind();
-state.settings = await api("/api/settings");
-
-function applyTradePortfolioUpdate(pf) {
-  if (!pf) return;
-  applyLivePortfolioData(pf);
-  updateHeaderPortfolioPill(pf);
-  setPortfolioData(pf);
-  if (state.activeView === "weekend") renderWeekend();
-}
-
-const handleOpenModalFromView = (spec) => {
-  openTradeModal({
-    ...spec,
-    onExecuted: (pf) => {
-      applyTradePortfolioUpdate(pf);
-      if (spec.onExecuted) spec.onExecuted(pf);
-    },
-  });
+// Plain names and units for the rules table. "%" keys are stored in percent, "f%" keys as fractions.
+const RULE = {
+  scan_hours_utc: ["Scan hour (UTC)"], entry_weekdays: ["Opens trades on"], tiers: ["Signals traded"], sides: ["Directions"], max_positions: ["Positions at once"],
+  min_score: ["Minimum score"], hold_scale: ["Holding time multiplier"], extend_on_reconfirm: ["Hold longer when the scan confirms"], max_extensions: ["Times it can hold longer"],
+  exit_on_flip: ["Close when the signal reverses"], max_group_side: ["Same side per sector"], max_correlation: ["Correlation between trades"], entry_offset_min: ["Minutes after 16:00 New York"],
+  max_spread_pct: ["Spread at entry", "%"], max_slippage_pct: ["Slippage at entry", "%"], max_entry_drift_r: ["Price drift since the scan", "R"], margin_min_eur: ["Smallest margin per trade", " €"], margin_max_eur: ["Largest margin per trade", " €"],
+  leverage_min: ["Lowest leverage", "x"], leverage_max: ["Highest leverage", "x"], max_margin_pct: ["Equity used as margin", "f%"], max_open_risk_pct: ["Equity at risk, all stops", "f%"],
+  max_trade_risk_pct: ["Equity at risk per trade", "f%"], daily_loss_halt_pct: ["Pause after a 24-hour loss of", "f%"], drawdown_halt_pct: ["Halt at a drawdown of", "f%"],
 };
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const unit = (k, v) => { const u = RULE[k]?.[1]; return u === "f%" ? `${+(v * 100).toFixed(1)}%` : `${v}${u || ""}`; };
+const rule = (k, v) => (k === "entry_weekdays" ? v.map((d) => DAYS[d]).join(", ") || "never" : k === "tiers" ? v.map((t) => title(t.replace("_trade", ""))).join(", ") || "none" : typeof v === "number" ? unit(k, v) : val(v));
+const val = (v) => (typeof v === "boolean" ? (v ? "yes" : "no") : Array.isArray(v) ? v.map((x) => title(String(x))).join(", ") || "none" : typeof v === "string" ? title(v) : v);
+function renderReviews() {
+  const el = $("#view-reviews"), d = S.reviews;
+  if (!d) return put(el, `<p class="loading">Loading reviews…</p>`);
+  const items = d.reviews.map((r, i) => {
+    const [tone, label] = REVIEW[r.status] || ["idle", title(r.status)];
+    const code = r.files.filter((f) => !f.startsWith("docs/"));
+    return `<details class="review" ${i === 0 ? "open" : ""}><summary><i class="dot ${tone}"></i><span class="r-title">${esc(r.title)}</span><span class="muted">${label}</span><time>${when(r.started_at)}</time></summary><div class="prose">${r.gate.length ? `<div class="gate"><b>Why it did not go live</b><ul>${r.gate.map((g) => `<li>${esc(g)}</li>`).join("")}</ul></div>` : ""}${code.length ? `<p class="files">Changed: ${code.map((f) => `<code>${esc(f)}</code>`).join(" ")}</p>` : ""}${md(r.body)}</div></details>`;
+  }).join("");
+  const rules = Object.entries(d.strategy).map(([sec, kv]) => `<table class="kv"><caption>${esc(title(sec))}</caption><thead><tr><th></th><th class="num">Now</th><th class="num">Hard limits</th></tr></thead><tbody>${Object.entries(kv).map(([k, v]) => { const b = d.bounds[sec]?.[k]; return `<tr><th scope="row">${esc(RULE[k]?.[0] || title(k))}</th><td class="num">${esc(String(rule(k, v)))}</td><td class="num muted">${b ? `${unit(k, b[0])} to ${unit(k, b[1])}` : ""}</td></tr>`; }).join("")}</tbody></table>`).join("");
+  put(el, `<article class="panel"><header><h2>Weekly reviews</h2><span class="muted">next ${when(d.next)}</span></header>${items || empty("No review yet", "Every Saturday Claude Code studies the week, adjusts the trading rules where the evidence supports it, and explains itself here.")}</article>
+    <article class="panel"><header><h2>Current trading rules</h2><span class="muted">a review can never exceed the hard limits</span></header><div class="rules">${rules}</div></article>`);
+}
 
-const handleQuickExecFromView = (endpoint, body, opts = {}) =>
-  quickExecute(endpoint, body, {
-    ...opts,
-    onSuccess: async (res) => {
-      if (res?.portfolio) applyTradePortfolioUpdate(res.portfolio);
-      if (opts.onSuccess) await opts.onSuccess(res);
-    },
-  }).catch(() => {});
-
-setCrashHandlers({
-  onScanDone: async () => {
-    await onCrashScanCompleted();
-  },
-  onOpenPortfolioPosition: (symbol) => {
-    switchView("portfolio");
-    jumpToPortfolioPosition(symbol);
-  },
-  onOpenTradeModal: handleOpenModalFromView,
-  onQuickExecute: handleQuickExecFromView,
+// ---------- refresh + events ----------
+const RENDER = { overview: renderOverview, trades: renderTrades, signals: renderSignals, reviews: renderReviews };
+async function refreshState() {
+  try { S.state = await api("/api/state"); failure = ""; } catch { fail("The dashboard cannot reach its server. If you use an SSH tunnel, check that it is still open."); return; }
+  renderHeader();
+  if (S.view === "overview") renderOverview();
+}
+async function refreshEquity() { try { S.equity = await api(`/api/equity?range=${S.range}`); drawEquity(); drawDays(); } catch { /* the status bar already reports it */ } }
+async function refreshView() {
+  try {
+    if (S.view === "overview") await refreshEquity();
+    if (S.view === "trades") S.trades = await api("/api/trades");
+    if (S.view === "signals") S.signals = await api(`/api/signals${S.scanId ? `?scan_id=${S.scanId}` : ""}`);
+    if (S.view === "reviews") S.reviews = await api("/api/reviews");
+  } catch { return; }
+  RENDER[S.view]();
+}
+function show() {
+  const v = location.hash.slice(1);
+  S.view = VIEWS.includes(v) ? v : "overview";
+  for (const x of VIEWS) $(`#view-${x}`).hidden = x !== S.view;
+  for (const a of $$(".view")) a.toggleAttribute("aria-current", a.hash === `#${S.view}`);
+  RENDER[S.view]();
+  scrollTo(0, 0);
+  refreshView();
+}
+document.addEventListener("click", async (e) => {
+  const chip = e.target.closest("[data-chips] button"), row = e.target.closest("[data-trade]");
+  if (chip) {
+    const g = chip.parentElement;
+    for (const b of g.children) b.setAttribute("aria-pressed", String(b === chip));
+    S[g.dataset.chips] = chip.dataset.v;
+    if (g.dataset.chips === "range") refreshEquity(); else RENDER[S.view]();
+  } else if (row) {
+    const id = +row.dataset.trade;
+    if (S.open.has(id)) S.open.delete(id); else S.open.add(id);
+    renderTrades();
+    if (S.open.has(id) && !S.detail[id]) { S.detail[id] = await api(`/api/trades/${id}`).catch(() => null); renderTrades(); }
+    $(`[data-trade="${id}"] .more`)?.focus({ preventScroll: true });
+  }
 });
-
-initPortfolio({
-  onPortfolioUpdated: (pf) => {
-    updateHeaderPortfolioPill(pf);
-    setPortfolioData(pf);
-    if (state.activeView === "weekend") renderWeekend();
-  },
-  onInspectInCrash: async (symbol) => {
-    switchView("crash");
-    await openCrashResearch(symbol);
-  },
-  onRunCrashScan: async () => {
-    switchView("crash");
-    await triggerCrashScanFromExternal();
-  },
-  onSettingsSynced: (newSettings) => {
-    state.settings = newSettings;
-    onCrashSettingsUpdated(newSettings);
-    onPortfolioSettingsUpdated(newSettings);
-  },
-  onOpenTradeModal: handleOpenModalFromView,
-  onQuickExecute: handleQuickExecFromView,
+document.addEventListener("change", (e) => { if (e.target.id === "scanPick") { S.scanId = +e.target.value; refreshView(); } });
+$("#pauseBtn").addEventListener("click", () => control(["paused", "halted"].includes(S.state?.status) ? "resume" : "pause"));
+$("#closeAllBtn").addEventListener("click", () => {
+  const p = S.state.positions, net = p.reduce((a, x) => a + x.upnl_eur, 0);
+  $("#confirmText").textContent = `This sells ${p.length} position${p.length > 1 ? "s" : ""} at market now (${signedEur(net)} unrealized) and pauses the bot until you press Resume.`;
+  $("#confirm").showModal();
 });
+$("#confirm").addEventListener("close", (e) => { if (e.target.returnValue === "yes") control("close_all"); e.target.returnValue = ""; });
+addEventListener("hashchange", show);
+let rz; addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { drawEquity(); drawDays(); if (S.view === "trades" && S.trades?.trades.length) rBars($("#rChart"), [...S.trades.trades].reverse()); }, 120); });
 
-initCrash();
+initHelpSystem();
+refreshState().then(show);
+setInterval(() => { if (!document.hidden) refreshState(); }, 5000);
+setInterval(() => { if (!document.hidden) refreshView(); }, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshState().then(refreshView); });

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from fastapi.testclient import TestClient
 
 from remora import model, storage
 from remora.analysis import calibration as cal_mod
@@ -12,7 +11,6 @@ from remora.analysis import edge as edge_mod
 from remora.analysis import positioning, risk, setups, technical
 from remora.config import Settings, update_settings
 from remora.crash import macro, perp_scoring, scoring
-from remora.server import app
 from remora.sources import derivs, kraken
 
 
@@ -395,7 +393,7 @@ def test_perp_portfolio_correlation_and_caps():
     assert pf["margin_used_eur"] <= 160.01
 
 
-def test_storage_and_server_perp_endpoints(tmp_path, monkeypatch):
+def test_storage_ignores_legacy_spot_scans(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "DB_PATH", tmp_path / "test_perp.db")
     storage.init()
 
@@ -414,17 +412,6 @@ def test_storage_and_server_perp_endpoints(tmp_path, monkeypatch):
 
     s = update_settings(Settings(), {"max_positions": 6}, persist=False)
     assert s.max_positions == 6
-
-    client = TestClient(app)
-    assert client.get("/static/crash_perps.js").status_code == 200
-    st = client.get("/api/crash/status").json()
-    assert st["mode"] == "perps"
-    assert "positioning" in st["stage_order"]
-
-    for q in ("", "?mode=perps", "?mode=spot"):
-        lat = client.get(f"/api/crash/latest{q}").json()
-        assert lat["mode"] == "perps"
-        assert lat["scan"]["id"] == sid_perp
 
 
 def test_toxic_hacked_squeeze_contract_is_capped_at_watch():

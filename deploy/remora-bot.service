@@ -1,0 +1,28 @@
+[Unit]
+Description=Remora trading bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=remora
+Group=remora
+# bot.env: REMORA_BOT_MODE=live|paper. kraken.env: the Kraken Futures API key (root-only file).
+EnvironmentFile=/etc/remora/bot.env
+EnvironmentFile=/etc/remora/kraken.env
+Environment=REMORA_BOT_DIR=/var/lib/remora/bot REMORA_DATA_DIR=/var/lib/remora/data PYTHONUNBUFFERED=1
+WorkingDirectory=/opt/remora/current
+ExecStart=/opt/remora/current/.venv/bin/python -m remora.bot run
+Restart=always
+RestartSec=10
+MemoryMax=3G
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/remora
+
+[Install]
+WantedBy=multi-user.target

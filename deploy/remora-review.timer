@@ -1,0 +1,9 @@
+[Unit]
+Description=Weekly Remora review, Saturday 09:00 UTC (after the week's trades, before the Sunday window)
+
+[Timer]
+OnCalendar=Sat *-*-* 09:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

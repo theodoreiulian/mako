@@ -1,0 +1,76 @@
+#!/bin/bash
+# Weekly review: Claude Code studies the week and may edit the trading rules; a fixed gate, run from
+# the release that is live now, decides whether the edits deploy. Runs as root from a systemd timer;
+# Claude itself runs as an ordinary user, sandboxed, with no access to the API keys or the ledger.
+set -uo pipefail
+REPO=/opt/remora/repo OWNER=teddy LIVE=/opt/remora/current
+export HOME=/root
+exec 9>/run/remora-review.lock; flock -n 9 || { echo "a review is already running"; exit 0; }
+
+git_o() { runuser -u "$OWNER" -- git -C "$REPO" "$@"; }
+bot() { runuser -u remora -- env REMORA_BOT_DIR=/var/lib/remora/bot REMORA_DATA_DIR=/var/lib/remora/data "$LIVE_DIR/.venv/bin/python" -m remora.bot "$@"; }
+# cd: python -m would otherwise prefer a package in the working directory over the release.
+LIVE_DIR=$(readlink -f "$LIVE"); cd "$LIVE_DIR"
+BASE=$(cat "$LIVE_DIR/REVISION"); DAY=$(date -u +%F); DOC=$REPO/docs/reviews/$DAY.md
+WORK=/var/lib/remora/review; install -d -o remora -g remora -m 755 "$WORK"
+GATE=$WORK/gate.json; rm -f "$GATE"
+ID=$(bot review-begin --rev "$BASE")
+
+finish() { # status rev note
+  install -m 644 "$DOC" "$WORK/doc.md" 2>/dev/null || rm -f "$WORK/doc.md"
+  bot review-finish --id "$ID" --status "$1" ${2:+--rev "$2"} --doc "$WORK/doc.md" --gate "$GATE" --note "${3:-}"
+}
+fail() { finish failed "" "$1"; exit 1; }
+trap 'fail "the review was interrupted"' TERM INT
+
+[ -z "$(git_o status --porcelain)" ] || fail "the repository on the server has uncommitted changes; commit or discard them in $REPO"
+[ "$(git_o rev-parse HEAD)" = "$BASE" ] || fail "the repository is not at the live revision ($BASE)"
+
+rm -rf "$WORK/data" && bot export --out "$WORK/data" || fail "could not export the week's data"
+rm -rf "$REPO/.review" && cp -r "$WORK/data" "$REPO/.review" && cp -r /opt/remora/baseline "$REPO/.review/baseline" 2>/dev/null
+chown -R "$OWNER": "$REPO/.review"
+
+sandboxed() { # run a command as the owner: no sudo, no keys, no ledger, no ssh or GitHub credentials
+  systemd-run --quiet --wait --pipe --collect --uid="$OWNER" --working-directory="$REPO" \
+    -p NoNewPrivileges=yes -p ProtectSystem=strict -p PrivateTmp=yes -p RuntimeMaxSec="$1" \
+    -p "ReadWritePaths=$REPO /home/$OWNER" \
+    -p "InaccessiblePaths=/etc/remora /var/lib/remora -/home/$OWNER/.ssh -/home/$OWNER/.config/gh" \
+    -p "ReadOnlyPaths=$REPO/.git -/home/$OWNER/.bashrc -/home/$OWNER/.bash_aliases -/home/$OWNER/.profile -/home/$OWNER/.local/bin -/home/$OWNER/.config" \
+    -E HOME="/home/$OWNER" -E PATH="$REPO/.venv/bin:/home/$OWNER/.local/bin:/usr/bin:/bin" -E UV_FROZEN=1 -E GIT_OPTIONAL_LOCKS=0 "${@:2}"
+}
+claude_run() {
+  sandboxed 5400 claude -p "$1" "${@:2}" --model opus --permission-mode acceptEdits --max-turns 200 --strict-mcp-config --setting-sources project \
+    --allowedTools "Read,Edit,Write,Glob,Grep,Bash(python:*),Bash(pytest:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*),Bash(ls:*),Bash(head:*),Bash(wc:*)" \
+    --disallowedTools "WebFetch,WebSearch,Task,Agent"
+}
+gate() { sandboxed 5400 "$LIVE_DIR/.venv/bin/python" -P -c "import sys; sys.path.insert(0, '$LIVE_DIR'); from remora.bot.__main__ import main; sys.exit(main())" gate --repo "$REPO" --python "$REPO/.venv/bin/python" > "$GATE"; }
+
+sandboxed 900 uv sync --frozen --extra dev --quiet || fail "could not prepare the Python environment"
+PROMPT=$(sed "s/{{DAY}}/$DAY/g" "$LIVE_DIR/deploy/review_prompt.md")
+OUT=$(claude_run "$PROMPT" 2>&1); RC=$?
+[ $RC -eq 0 ] || { git_o checkout -q -- . ; git_o clean -fdq; fail "Claude Code did not finish: ${OUT: -400}"; }
+
+if ! gate; then  # one chance to fix what the gate refused
+  claude_run "The deploy gate refused your working tree. Fix the problems (revert a change if needed) and update the report.
+$(cat "$GATE")" --continue > /dev/null 2>&1
+  gate
+fi
+OK=$("$LIVE_DIR/.venv/bin/python" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("no" if not d["ok"] else "code" if d["code_changed"] else "doc")' "$GATE" 2>/dev/null || echo no)
+
+if [ "$OK" = no ]; then
+  git_o add -A -N; git_o diff > "$WORK/rejected-$DAY.patch"
+  finish rejected
+  git_o reset -q --hard "$BASE"; git_o clean -fdq
+  exit 0
+fi
+git_o add -A
+git_o -c user.name="Remora weekly review" -c user.email="remora@localhost" commit -q -m "Weekly review $DAY" \
+  -m "$(head -1 "$DOC" | sed 's/^# *//')" -m "Co-Authored-By: Claude <noreply@anthropic.com>"
+NEW=$(git_o rev-parse HEAD)
+# A report-only week is deployed too, so the live revision always equals the repository.
+if /opt/remora/bin/deploy-release "$NEW"; then
+  [ "$OK" = code ] && finish deployed "$NEW" || finish no_change "$NEW"
+else
+  git_o reset -q --hard "$BASE"
+  finish rolled_back "$BASE" "the bot was not healthy on the new code, so the previous version was restored"
+fi

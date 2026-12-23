@@ -14,7 +14,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
+DATA_DIR = Path(os.environ.get("REMORA_DATA_DIR") or (ROOT / "data")).expanduser()
 WEB_DIR = ROOT / "web"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 KRAKEN_KEYS_PATH = DATA_DIR / "kraken_keys.json"

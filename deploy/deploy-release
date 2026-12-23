@@ -1,0 +1,36 @@
+#!/bin/bash
+# Put a commit of /opt/remora/repo live, check the bot really runs on it, roll back if not.
+# Usage: deploy-release <commit>      (root)
+set -euo pipefail
+REPO=/opt/remora/repo OWNER=teddy
+as_owner() { runuser -u "$OWNER" -- "$@"; }
+SHA=$(as_owner git -C "$REPO" rev-parse --verify "$1^{commit}")
+REL=/opt/remora/releases/$SHA
+PREV=$(readlink -f /opt/remora/current 2>/dev/null || true)
+
+if [ ! -e "$REL/.ready" ]; then
+  rm -rf "$REL"
+  install -d -o "$OWNER" "$REL"
+  as_owner bash -c "git -C '$REPO' archive '$SHA' | tar -x -C '$REL'"
+  echo "$SHA" > "$REL/REVISION"
+  (cd "$REL" && as_owner env UV_LINK_MODE=copy UV_PYTHON=/usr/bin/python3 /home/$OWNER/.local/bin/uv sync --frozen --extra dev --quiet)
+  chown -R root:root "$REL"
+  touch "$REL/.ready"
+fi
+
+switch() {
+  ln -sfn "$1" /opt/remora/current.new && mv -T /opt/remora/current.new /opt/remora/current
+  systemctl restart remora-bot remora-web
+}
+START=$(date +%s)
+switch "$REL"
+if runuser -u remora -- env REMORA_BOT_DIR=/var/lib/remora/bot REMORA_DATA_DIR=/var/lib/remora/data \
+     "$REL/.venv/bin/python" -m remora.bot health --rev "$SHA" --since "$START" --wait 240; then
+  echo "live: $SHA"
+  # keep the five newest releases
+  ls -1dt /opt/remora/releases/*/ | tail -n +6 | while read -r d; do [ "$(readlink -f "$d")" = "$REL" ] || rm -rf "$d"; done
+else
+  echo "unhealthy: $SHA" >&2
+  if [ -n "$PREV" ] && [ -d "$PREV" ] && [ "$PREV" != "$REL" ]; then switch "$PREV"; echo "rolled back to $(cat "$PREV/REVISION")" >&2; fi
+  exit 1
+fi

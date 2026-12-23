@@ -1541,10 +1541,12 @@ def _build_perp_narrative(
         "no_edge": "NO EDGE",
     }.get(tier, tier.upper())
 
-    bits = [
-        f"{disp} ({sym}) trades at {plan['entry']:g} ({r24:+.1f}% 24h" if r24 is not None else f"{disp} ({sym}) at {plan['entry']:g} ("
-    ]
-    bits[-1] += f", {r7:+.1f}% 7d, {dd:.1f}% off peak, 4h RSI {rsi4 if rsi4 is not None else 'n/a'})."
+    moves = [txt for v, txt in (
+        (r24, f"{r24:+.1f}% 24h" if r24 is not None else ""),
+        (r7, f"{r7:+.1f}% 7d" if r7 is not None else ""),
+        (dd, f"{dd:.1f}% off peak" if dd is not None else ""),
+    ) if v is not None] + [f"4h RSI {rsi4 if rsi4 is not None else 'n/a'}"]
+    bits = [f"{disp} ({sym}) trades at {plan['entry']:g} ({', '.join(moves)})."]
     if f8 is not None:
         bits.append(f"Kraken funding is {f8:+.4f}%/8h across ${((pos.get('oi_usd_total') or pos.get('oi_usd_kraken') or 0)/1e6):.1f}M total OI.")
     bits.append(f"Classified as {archetype} -> {tier_lbl} (Score {score}/100, {plan['expected_r']:+.2f}R).")
@@ -1556,7 +1558,7 @@ def _build_perp_narrative(
     if f8 is not None and f8 > 0.04:
         bears.append(f"Crowded longs paying {f8:+.4f}%/8h funding — squeeze-down risk")
     if (cm.get("rebound_from_low_7d_pct") or 0) >= 12.0 and (dd or 0) <= -15.0:
-        bears.append(f"Already bounced +{cm['rebound_from_low_7d_pct']:.1f}% from 7d low inside {dd:.1f}% drawdown — vulnerable to relief fade")
+        bears.append(f"Already bounced +{cm['rebound_from_low_7d_pct']:.1f}% from 7d low inside {dd or 0:.1f}% drawdown — vulnerable to relief fade")
     if (cm.get("rsi_4h") or 50) <= 32.0:
         bulls.append(f"4h RSI capitulated at {cm['rsi_4h']:.1f} (near oversold bounce zone)")
     for bc in (cat.get("bull_cues") or [])[:2]:
@@ -1578,7 +1580,7 @@ def _build_perp_narrative(
     return {
         "headline": f"{tier_lbl}: {disp} — {archetype}"[:115],
         "thesis": " ".join(bits),
-        "crash_angle": f"Regime {regime}: 7d {r7:+.1f}% vs peak DD {dd:.1f}% (7d rebound {cm.get('rebound_from_low_7d_pct', 0):+.1f}%)." if r7 is not None else f"Regime {regime}.",
+        "crash_angle": f"Regime {regime}: 7d {r7:+.1f}% vs peak DD {dd:.1f}% (7d rebound {cm.get('rebound_from_low_7d_pct') or 0:+.1f}%)." if r7 is not None and dd is not None else f"Regime {regime}.",
         "entry_strategy": entry_strat,
         "bull_points": bulls[:5],
         "bear_points": bears[:5],

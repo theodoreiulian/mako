@@ -1,0 +1,39 @@
+{
+  "weekly": {
+    "enabled": true,
+    "scan_hours_utc": [16],
+    "entry_weekdays": [0, 1, 2, 3, 4],
+    "tiers": ["strong_trade"],
+    "sides": ["long", "short"],
+    "max_positions": 4,
+    "min_score": 0,
+    "hold_scale": 1.0,
+    "extend_on_reconfirm": true,
+    "max_extensions": 2,
+    "exit_on_flip": true,
+    "max_group_side": 2,
+    "max_correlation": 0.65
+  },
+  "sunday": {
+    "enabled": true,
+    "entry_offset_min": 10,
+    "max_positions": 4
+  },
+  "execution": {
+    "max_spread_pct": 0.5,
+    "max_slippage_pct": 0.4,
+    "max_entry_drift_r": 0.25
+  },
+  "risk": {
+    "risk_profile": "growth",
+    "margin_min_eur": 20,
+    "margin_max_eur": 140,
+    "leverage_min": 2,
+    "leverage_max": 10,
+    "max_margin_pct": 0.9,
+    "max_open_risk_pct": 0.2,
+    "max_trade_risk_pct": 0.05,
+    "daily_loss_halt_pct": 0.08,
+    "drawdown_halt_pct": 0.25
+  }
+}
