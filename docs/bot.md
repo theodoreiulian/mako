@@ -15,21 +15,19 @@ Every 20 seconds the engine (`remora/bot/engine.py`):
 | | Weekly trades | Sunday trades |
 |---|---|---|
 | Source | Perpetuals scan, daily at 16:00 UTC | Weekend reversal on stock and index perps |
-| Opens | Monday to Friday, or any time margin is under 80% | Sunday from 16:10 New York time, before 17:45 |
+| Opens | Monday to Friday, every score of 70 or more | Sunday from 16:10 New York time, before 17:45 |
 | Take-profit | yes | no |
-| Closes | stop, target, 96–120 h time limit, or a reversed signal. A scan that recommends it again extends the limit (twice at most) | stop, or Monday 10:30 New York |
+| Closes | stop, target, 96–120 h time limit, or the other side scoring over the bar. Scoring over the bar again extends the limit (twice at most) | stop, or Monday 10:30 New York |
 | Priority | first | only margin, risk and contracts the weekly trades leave free |
 
 Weekly positions run through the weekend and are never closed for a Sunday trade. Weekends next to a US market
 holiday have no Sunday trades. Sunday trades close before Monday's scan, so that scan gets the margin back.
 
-**At least 80% of the account is always in use as margin** (the owner's rule). Whenever margin falls under 80% of equity, on any day
-and at any hour, the bot scans at once and tops up to about 85%. It takes strong signals first, then tactical ones, then the scanner's
-best "watch" ideas with positive expected profit and no safety blocker; only then does it relax the sector and correlation limits.
-A position with a wide stop gets less leverage (down to 1x), so the margin is used without breaking the risk caps. If nothing
-passes, it says so on the dashboard and retries hourly. A contract that was stopped out waits 24 hours. Margin can sit below 80% for the few
-minutes a scan takes, and stays below while the bot is paused or halted. With weekly trades holding this much, Sunday trades only
-happen when margin happens to be free.
+**Every contract that scores 70 or more is opened**, highest score first (`weekly.min_score`; the owner's rule). There is no limit on the
+number of positions, and no sector or correlation limit: only the risk and margin caps below can stop one. If margin is short,
+the position gets more leverage as long as liquidation stays 1.6x further away than the stop. The scanner caps contracts it blocks for safety
+(thin market, extreme volatility, a hack...) at 60, so those never qualify. Of 40 past signals over 70, the average was +0.17R; the
+126 over 67 averaged about zero.
 
 **Entries** are immediate-or-cancel limit orders on isolated margin, at most 0.4% past the best price. They are skipped if
 the spread is too wide or the price moved more than 0.25R since the scan. An order is never sent twice: if
@@ -46,9 +44,9 @@ scan does not open single stocks; funds (SPY, QQQ…), index, commodity and cryp
 |---|---|---|
 | Equity at risk per trade | 5% | 10% |
 | Equity at risk across all stops | 20% | 50% |
-| Equity used as margin | 80% to 90% | 80% to 95% |
+| Equity used as margin, at most | 90% | 95% |
 | Leverage | 2x to 10x | 10x (Kraken's cap) |
-| Weekly positions | 5 | 12 |
+| Score needed to open | 70 | 61 to 90 |
 | Loss in 24 hours that stops new trades (lifts by itself) | 8% | 25% |
 | Drawdown that stops new trades (needs Resume) | 25% | 50% |
 
