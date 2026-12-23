@@ -6,7 +6,7 @@ REPO=/opt/remora/repo OWNER=teddy
 as_owner() { runuser -u "$OWNER" -- "$@"; }
 SHA=$(as_owner git -C "$REPO" rev-parse --verify "$1^{commit}")
 REL=/opt/remora/releases/$SHA
-PREV=$(readlink -f /opt/remora/current 2>/dev/null || true)
+PREV=$(readlink -e /opt/remora/current || true)  # empty on the first deploy
 
 if [ ! -e "$REL/.ready" ]; then
   rm -rf "$REL"
@@ -22,6 +22,7 @@ switch() {
   ln -sfn "$1" /opt/remora/current.new && mv -T /opt/remora/current.new /opt/remora/current
   systemctl restart remora-bot remora-web
 }
+cd "$REL"  # python -m would otherwise prefer the package in the caller's directory
 START=$(date +%s)
 switch "$REL"
 if runuser -u remora -- env REMORA_BOT_DIR=/var/lib/remora/bot REMORA_DATA_DIR=/var/lib/remora/data \

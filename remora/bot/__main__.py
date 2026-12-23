@@ -93,6 +93,7 @@ def apply_control(action: str) -> None:
 
 def cmd_health(a) -> int:
     """Exit 0 once the engine has completed a cycle on revision `rev` after `since`."""
+    ledger.init()
     end = time.time() + a.wait
     while True:
         live = ledger.get_meta("live") or {}
