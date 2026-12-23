@@ -2,7 +2,8 @@
 # Put a commit of /opt/mako/repo live, check the bot really runs on it, roll back if not.
 # Usage: deploy-release <commit>      (root)
 set -euo pipefail
-REPO=/opt/mako/repo OWNER=teddy
+REPO=/opt/mako/repo
+OWNER=$(stat -c %U "$REPO")  # the ordinary user who owns the checkout
 as_owner() { runuser -u "$OWNER" -- "$@"; }
 SHA=$(as_owner git -C "$REPO" rev-parse --verify "$1^{commit}")
 REL=/opt/mako/releases/$SHA

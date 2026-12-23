@@ -272,3 +272,4 @@ dialog form { display: flex; justify-content: flex-end; gap: 8px; }
   .chips button { padding: 7px 9px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.tag.demo { color: var(--warn); font-weight: 600; }

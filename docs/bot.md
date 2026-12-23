@@ -70,8 +70,8 @@ rarely to learn from alone.
 ## Operating it
 
 ```
-ssh -N -L 8787:127.0.0.1:8787 teddy@72.62.233.162        # dashboard: http://127.0.0.1:8787
-ssh teddy@72.62.233.162
+ssh -N -L 8787:127.0.0.1:8787 you@your-server        # dashboard: http://127.0.0.1:8787
+ssh you@your-server
   journalctl -u mako-bot -f                            # engine log
   systemctl status mako-bot mako-web mako-review.timer
   sudo systemctl start mako-review                     # run the review now
@@ -88,9 +88,10 @@ Files on the server: `/opt/mako/repo` (branch `live`), `/opt/mako/releases/<comm
 ## Shipping your own changes
 
 ```
-git fetch teddy@72.62.233.162:/opt/mako/repo live && git merge FETCH_HEAD   # bring in the reviews
+git config mako.vps you@your-server                                             # once
+git fetch you@your-server:/opt/mako/repo live && git merge FETCH_HEAD   # bring in the reviews
 ./deploy/push.sh                                                              # tests are on you; rolls back if unhealthy
 ```
 
-The review signs in with the Claude account of the `teddy` user on the server. If that login expires, reviews fail (the
+The review signs in with the Claude account of the user who owns `/opt/mako/repo` on the server. If that login expires, reviews fail (the
 dashboard says so) and trading continues on the current rules. Run `claude auth login` on the server to fix it.

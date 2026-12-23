@@ -1,0 +1,11 @@
+name: Idea
+description: Suggest a feature, a data source or a strategy to test
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes: { label: The idea, description: "What should Mako do, and what problem does it solve?" }
+    validations: { required: true }
+  - type: textarea
+    id: evidence
+    attributes: { label: Evidence, description: "For strategy ideas: replay results, the period tested and the costs assumed." }

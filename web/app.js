@@ -56,7 +56,7 @@ function fail(msg) { failure = msg; renderHeader(); }
 function renderHeader() {
   const s = S.state, key = failure && !s ? "unreachable" : s?.status || "never_started";
   const [tone, label] = STATUS[key];
-  put($("#statusPill"), `<i class="dot ${tone}"></i><b>${label}</b>${s?.cycle_age_s != null ? `<span class="muted">checked ${ago(s.cycle_age_s)}</span>` : ""}`);
+  put($("#statusPill"), `<i class="dot ${tone}"></i><b>${label}</b>${s?.mode === "demo" ? `<span class="tag demo">Demo data</span>` : ""}${s?.cycle_age_s != null ? `<span class="muted">checked ${ago(s.cycle_age_s)}</span>` : ""}`);
   const up = s && !["never_started"].includes(s.status);
   const paused = s?.status === "paused" || s?.status === "halted";
   $("#pauseBtn").hidden = $("#closeAllBtn").hidden = !up;
