@@ -172,7 +172,7 @@ class PerpCrashScanner:
 
     def __init__(self, settings: Settings, emit: Callable[[dict], None], persist: bool = True):
         """persist=False runs the scan without recording it in the app's scan history
-        (used by the paper account in remora/paper, which keeps its own ledger)."""
+        (used by the bot, which keeps its own ledger)."""
         self.s = settings
         self.persist = persist
         self.mode = "perps"

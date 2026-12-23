@@ -25,8 +25,8 @@ from typing import Any, Callable
 
 from ..analysis import weekend as W
 from ..net import Fetcher
-from . import guardrails, ledger, policy
-from .broker import TAKER, BrokerError, LiveBroker, OrderUnknown, PaperBroker, State, pause, round_down
+from . import guardrails, ledger, market, policy
+from .broker import TAKER, BrokerError, LiveBroker, OrderUnknown, State, pause
 
 log = logging.getLogger("remora.bot")
 
@@ -52,7 +52,7 @@ def is_flow(info: str) -> bool:
 
 
 class Engine:
-    def __init__(self, broker: LiveBroker | PaperBroker, strategy: dict | None = None):
+    def __init__(self, broker: LiveBroker, strategy: dict | None = None):
         self.b = broker
         self.s = strategy or guardrails.load_strategy()
         self.rev = code_rev()
@@ -100,7 +100,7 @@ class Engine:
     async def start(self) -> None:
         ledger.init()
         if ledger.get_meta("mode") not in (None, self.b.mode):
-            raise RuntimeError(f"this ledger belongs to a {ledger.get_meta('mode')} account; use another REMORA_BOT_DIR")
+            raise RuntimeError("this ledger does not belong to the live account; use another REMORA_BOT_DIR")
         await self.sync_log()
         st = await self._sync()
         if ledger.get_meta("started_at") is None:
@@ -108,7 +108,7 @@ class Engine:
             ledger.set_meta("started_at", time.time())
             ledger.set_meta("start_equity_eur", st.equity_eur)
             ledger.set_meta("start_log_id", ledger.last_log_id())
-            ledger.event("start", f"Bot started in {self.b.mode} mode with {st.equity_eur:.2f} EUR")
+            ledger.event("start", f"Bot started with {st.equity_eur:.2f} EUR")
         with ledger.conn() as c:  # scans cannot survive a restart
             c.execute("UPDATE scans SET status='failed', error='interrupted by a restart', finished_at=? WHERE status='running'", (time.time(),))
         prev = ledger.get_meta("code_rev")
@@ -666,11 +666,40 @@ def kt_round(px: float, tick: float) -> float:
     return round_tick(px, tick) if tick else px
 
 
-async def resolve_shadows() -> int:
-    """Follow every recommendation past its deadline on 1h candles (same rules as the paper account)."""
-    from ..paper import market
-    from ..paper.engine import shadow_outcome
+def shadow_outcome(side: str, entry: float, stop: float, target: float, k1h: dict, start: float,
+                   deadline: float, cost_frac: float, funding_frac: float) -> dict | None:
+    """1h-bar replay of a recommendation that was not traded (same rules as the backtest)."""
+    t = k1h["t"]
+    m = (t >= start - 3600) & (t < deadline)
+    if not m.any():
+        return None
+    o, h, l, c = k1h["o"][m], k1h["h"][m], k1h["l"][m], k1h["c"][m]
+    long = side == "long"
+    sgn = 1 if long else -1
+    status, px = "time", float(c[-1])
+    mae = mfe = 0.0
+    for j in range(len(o)):
+        mae = max(mae, (1 - l[j] / entry) if long else (h[j] / entry - 1))
+        mfe = max(mfe, (h[j] / entry - 1) if long else (1 - l[j] / entry))
+        hit_s = l[j] <= stop if long else h[j] >= stop
+        hit_t = h[j] >= target if long else l[j] <= target
+        if hit_s:
+            gap = o[j] <= stop if long else o[j] >= stop
+            status, px = "stop", float(o[j] if gap else stop)
+            break
+        if hit_t:
+            status, px = "target", float(target)
+            break
+    stop_frac = abs(stop / entry - 1)
+    pnl = sgn * (px / entry - 1) - cost_frac + funding_frac
+    return {"exit_reason": status, "exit_px": px, "pnl_pct": round(pnl * 100, 3),
+            "r": round(pnl / stop_frac, 3) if stop_frac else None,
+            "mae_pct": round(mae * 100, 2), "mfe_pct": round(mfe * 100, 2),
+            "funding_pct": round(funding_frac * 100, 4)}
 
+
+async def resolve_shadows() -> int:
+    """Follow every recommendation past its deadline on 1h candles (same rules as backtest/perp_replay.py)."""
     f, n, fund = Fetcher(), 0, {}
     now = time.time()
     try:

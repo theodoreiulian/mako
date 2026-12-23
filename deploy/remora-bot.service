@@ -7,7 +7,7 @@ StartLimitIntervalSec=0
 [Service]
 User=remora
 Group=remora
-# bot.env: REMORA_BOT_MODE=live|paper. kraken.env: the Kraken Futures API key (root-only file).
+# bot.env: REMORA_BOT_MODE=live arms the bot. kraken.env: the Kraken Futures API key (root-only file).
 EnvironmentFile=/etc/remora/bot.env
 EnvironmentFile=/etc/remora/kraken.env
 Environment=REMORA_BOT_DIR=/var/lib/remora/bot REMORA_DATA_DIR=/var/lib/remora/data PYTHONUNBUFFERED=1

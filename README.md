@@ -15,16 +15,9 @@ How it works, how to operate it and how to deploy it: **[docs/bot.md](docs/bot.m
 ssh -N -L 8787:127.0.0.1:8787 teddy@72.62.233.162     # then open http://127.0.0.1:8787
 ```
 
-Run it locally on a simulated account:
-
-```
-uv run python -m remora.bot run --mode paper
-uv run remora                                         # dashboard at http://127.0.0.1:8787
-```
-
 ## Honest limits
 
-- No strong edge has been proven. The one-year replay found no robust weekday signal. The 27-day paper account
+- No strong edge has been proven. The one-year replay found no robust weekday signal. A 27-day simulated test
   (Nov 24 to Dec 23, 2026) made +1% over 26 trades: "strong" signals averaged +0.37R (n=15), "tactical" ones −0.60R
   (n=11), so the bot starts with strong signals only.
 - Sunday rule, one-year backtest: 193 trades, +1.4% per trade after costs, 57% green, worst −11%. Almost all of the profit
@@ -44,17 +37,6 @@ uv run python -m remora.backtest sync                 # Kraken candles (15m/1h/4
 uv run python -m remora.backtest news                 # archive of every news / social source (slow: hours)
 uv run python -m remora.backtest run --label v2 --calibrated
 uv run python -m remora.backtest events               # per-source news event study
-```
-
-## Paper account
-
-`remora/paper/` is a 200 EUR mock Kraken Futures account. It trades the Perpetuals scan's book
-the same way Quick Open does (real order-book fills, mark-triggered SL/TP, real funding) and
-stores everything needed to study the losses. It runs on a schedule from launchd and has no UI.
-See `docs/paper-account.md`.
-
-```
-uv run python -m remora.paper report
 ```
 
 ## Development

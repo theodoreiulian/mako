@@ -14,12 +14,17 @@ from pathlib import Path
 from . import ledger
 
 
-def cmd_run(a) -> int:
+def cmd_run(_a) -> int:
+    if os.environ.get("REMORA_BOT_MODE") != "live":
+        # Two bots on one account would fight over it, so only the armed server may run it.
+        print("Not starting: this trades the real Kraken account and already runs on the server.\n"
+              "Set REMORA_BOT_MODE=live only on the one machine that should trade.", file=sys.stderr)
+        return 2
     import fcntl
 
     from ..config import kraken_credentials
     from ..net import Fetcher
-    from .broker import LiveBroker, PaperBroker
+    from .broker import LiveBroker
     from .engine import Engine
 
     ledger.BOT_DIR.mkdir(parents=True, exist_ok=True)
@@ -34,11 +39,8 @@ def cmd_run(a) -> int:
     async def go():
         f = Fetcher(timeout=15)
         try:
-            if a.mode == "live":
-                c = kraken_credentials()
-                b = LiveBroker(f, c["futures_key"] or "", c["futures_secret"] or "")
-            else:
-                b = PaperBroker(f, a.paper_capital)
+            c = kraken_credentials()
+            b = LiveBroker(f, c["futures_key"] or "", c["futures_secret"] or "")
             await Engine(b).run()
         finally:
             await f.close()
@@ -136,9 +138,7 @@ def cmd_gate(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(prog="python -m remora.bot")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = sub.add_parser("run", help="trade 24/7")
-    p.add_argument("--mode", choices=("paper", "live"), default=os.environ.get("REMORA_BOT_MODE", "paper"))
-    p.add_argument("--paper-capital", type=float, default=float(os.environ.get("REMORA_PAPER_CAPITAL", "200")))
+    p = sub.add_parser("run", help="trade the real account 24/7")
     p.set_defaults(fn=cmd_run)
     p = sub.add_parser("scan-worker")
     p.add_argument("kind", choices=("weekly", "sunday"))

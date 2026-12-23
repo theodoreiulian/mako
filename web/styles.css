@@ -69,8 +69,6 @@ h2, h3, p { margin: 0; }
 .pill { display: flex; align-items: center; gap: 8px; font-size: 12px; white-space: nowrap; padding-right: 6px; }
 .dot { width: 7px; height: 7px; border-radius: 1px; background: var(--faint); flex: none; }
 .dot.ok { background: var(--up); } .dot.warn { background: var(--warn); } .dot.bad { background: var(--down); }
-.mode { font: 500 11px/1 var(--f-mono); padding: 4px 6px; border: 1px solid var(--line-strong); border-radius: var(--r-badge); color: var(--mute); }
-.mode.live { color: var(--text); }
 .btn {
   background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--r-badge);
   padding: 6px 11px; font-weight: 500; font-size: 12px; white-space: nowrap;

@@ -8,6 +8,7 @@ import subprocess
 import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from remora.bot import broker as B
@@ -399,29 +400,24 @@ async def test_close_all(monkeypatch):
     assert k.pos == {} and e.entries_blocked() and ledger.get_meta("close_all") is None
 
 
-async def test_paper_broker_round_trip(monkeypatch):
-    px = {"v": 100.0}
-    b = B.PaperBroker(None, 200.0)
+def bars(rows, t0=1_000_020.0 * 60):
+    a = np.array(rows, dtype=float)
+    t = t0 + 60 * np.arange(len(a))
+    return {"t": t, "o": a[:, 0], "h": a[:, 1], "l": a[:, 2], "c": a[:, 3]}
 
-    async def md():
-        return {"PF_SOLUSD": {"markPrice": px["v"], "bid": px["v"], "ask": px["v"], "fundingRate": 0.0}}, 1.0
 
-    async def ob(_s):
-        return {"bids": [[px["v"], 1e6]], "asks": [[px["v"], 1e6]]}
+def test_shadow_outcome_matches_replay_rules():
+    t = 3600.0 * np.arange(10)
+    k = {"t": t, "o": np.full(10, 100.0), "h": np.full(10, 101.0), "l": np.full(10, 99.0), "c": np.full(10, 100.0)}
+    k["l"][4] = 94.0
+    out = E.shadow_outcome("long", 100.0, 95.0, 110.0, k, 3600, 3600 * 9, 0.002, 0.0)
+    assert out["exit_reason"] == "stop" and out["r"] == pytest.approx((-0.05 - 0.002) / 0.05, abs=1e-3)
 
-    async def ins():
-        return {"PF_SOLUSD": inst()}
 
-    b.market_data, b.order_book, b.instruments = md, ob, ins
-    e = make(b)
-    await e.start()
-    tid, _ = await open_one(e, rec(qty=1.0, side="short", stop=105.0, target=90.0))
-    px["v"] = 89.0
-    await settle(e, monkeypatch)
-    t = ledger.rows("SELECT * FROM trades WHERE id=?", (tid,))[0]
-    assert t["exit_reason"] == "target" and t["net_usd"] == pytest.approx(11 - 0.0005 * 189)
-    st = await b.sync()
-    assert st.equity_usd == pytest.approx(200 + t["net_usd"])
+def test_bot_refuses_to_start_unless_armed(monkeypatch):
+    from remora.bot.__main__ import cmd_run
+    monkeypatch.delenv("REMORA_BOT_MODE", raising=False)
+    assert cmd_run(None) == 2
 
 
 def test_send_order_is_not_retried_after_a_timeout():

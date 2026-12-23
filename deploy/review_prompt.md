@@ -9,7 +9,7 @@ Nobody will answer questions during this session. Do not commit; a script does t
 - `shadows.csv`: every signal the scanner produced, traded or not, followed to its outcome. This is the largest sample
 - `decisions_week.csv`: what the bot did with each signal and why; `events_week.csv`: errors, refusals, halts
 - `equity.csv`, `past_reviews.csv`, `strategy.json` (live settings), `hard_limits.json`
-- `baseline/`: 27 days of the earlier paper account (Nov 24 to Dec 23 2026), 568 followed signals
+- `baseline/`: 568 signals followed to their outcome before the bot went live (Nov 24 to Dec 23 2026)
 
 Also read `docs/bot.md`, `docs/reviews/` (your earlier reports), `docs/backtest-results.md` and
 `docs/model-review.md`. They list ideas that were tested and failed; do not try those again without new data.

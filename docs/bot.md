@@ -66,10 +66,8 @@ ssh teddy@72.62.233.162
 no login and listens on the server's loopback only, so SSH is its lock.
 
 Files on the server: `/opt/remora/repo` (branch `live`), `/opt/remora/releases/<commit>` and the `current` link,
-`/etc/remora/kraken.env` (API key, root only), `/etc/remora/bot.env` (`REMORA_BOT_MODE=live` or `paper`),
+`/etc/remora/kraken.env` (API key, root only), `/etc/remora/bot.env` (`REMORA_BOT_MODE=live`; without it the bot refuses to start),
 `/var/lib/remora/bot` (ledger).
-
-A ledger belongs to one mode. To switch, stop the bot, move `/var/lib/remora/bot` aside, edit `bot.env`, start it.
 
 ## Shipping your own changes
 
