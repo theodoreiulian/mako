@@ -28,7 +28,7 @@ the spread is too wide or the price moved more than 0.25R since the scan. An ord
 the connection drops mid-request, the bot looks at the account to see what happened.
 
 **Single stocks** need the Nasdaq earnings calendar. When that feed is down (it refuses the server's address), the weekly
-scan does not open single stocks; index, commodity and crypto contracts, and Sunday trades, are unaffected.
+scan does not open single stocks; funds (SPY, QQQ…), index, commodity and crypto contracts, and Sunday trades, are unaffected.
 
 ## Limits
 

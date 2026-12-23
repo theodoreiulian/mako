@@ -210,6 +210,9 @@ def test_single_stocks_need_the_earnings_calendar():
     r = rec(inst={"asset_class": "stock", "equity_ticker": "AAPL"})
     assert policy.pick_weekly([r], [], w, equity_feed_ok=False)[0]["action"] == "skip"
     assert policy.pick_weekly([r], [], w, equity_feed_ok=True)[0]["action"] == "open"
+    korean, fund = rec(inst={"asset_class": "stock", "equity_ticker": None}), rec(inst={"asset_class": "stock", "equity_ticker": "SPY"})
+    assert policy.pick_weekly([korean], [], w, equity_feed_ok=False)[0]["action"] == "skip"
+    assert policy.pick_weekly([fund], [], w, equity_feed_ok=False)[0]["action"] == "open"
 
 
 def test_correlated_same_side_is_skipped():

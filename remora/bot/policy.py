@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 import numpy as np
 
 SLOT_CATCHUP_S = 2 * 3600
+# Listed as "stocks" by Kraken but have no earnings of their own.
+FUNDS = {"SPY", "QQQ", "GLD", "SOXL", "SOXS", "EWZ", "EWY"}
 
 
 # ------------------------------------------------------------------ schedule
@@ -114,7 +116,7 @@ def pick_weekly(results: list[dict], held: list[dict], w: dict, *, equity_feed_o
             d["reason"] = f"score {r.get('score')} is under {w['min_score']:g}"
         elif (plan.get("expected_r") or 0) <= 0:
             d["reason"] = "no expected profit after costs"
-        elif inst.get("equity_ticker") and inst.get("asset_class") == "stock" and not equity_feed_ok:
+        elif inst.get("asset_class") == "stock" and inst.get("equity_ticker") not in FUNDS and not equity_feed_ok:
             d["reason"] = "earnings calendar unavailable: single stocks are not opened blind"
         elif r["symbol"] in exclude:
             d["reason"] = "entry was refused"
